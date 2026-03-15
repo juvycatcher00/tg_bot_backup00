@@ -1,0 +1,1395 @@
+# РЕКОМЕНДАЦИИ ПО ПРОИЗВОДИТЕЛЬНОСТИ:
+# 1. Используйте asyncio.gather() для параллельных операций
+# 2. Кэшируйте часто используемые данные
+# 3. Избегайте блокирующих операций в асинхронном коде
+# 4. Используйте connection pooling для БД
+# 5. Оптимизируйте запросы к БД с помощью индексов
+import logging
+from enhanced_error_handler import handle_errors
+
+logger = logging.getLogger(__name__)
+
+# TODO: Найдено 18 глобальных переменных. Рекомендуется инкапсулировать их в классы.
+from aiogram import Router, F
+from aiogram.filters import Command
+from callback_utils import safe_answer_callback, safe_edit_message_text, safe_edit_message_reply_markup
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+import asyncio
+import time
+from src.services.bot_metrics import metrics
+from database_postgresql_pgbouncer import Database, get_database
+from input_validation import InputValidator, validate_input
+from src.keyboards.inline_keyboards import (
+    main_menu_keyboard, 
+    language_keyboard,
+    agreement_keyboard,
+    continue_keyboard
+)
+from texts import get_text, Texts, format_text
+from utils import safe_send_message, safe_edit_message
+from forms import SendFileForm, SettingsForm, PaymentForm, AdminForm, RegistrationForm
+from chat_history_manager import track_chat_history
+from security_validator import SecurityValidator
+# from security_fixes import SecurityFixer  # Временно отключено
+from secure_handlers import SecureHandlers
+from src.services.photo_cache_service import photo_cache
+import asyncio
+from src.utils.referral_utils import decode_referral_code, validate_referral_code
+
+router = Router()
+
+# Используем унифицированную систему кеширования с заглушкой
+cache_service = None
+get_cached_user_data = None
+invalidate_user_data = None
+
+try:
+    from unified_cache_system import cache_service, get_cached_user_data, invalidate_user_data
+except ImportError:
+    logger.warning("unified_cache_system not available, using dummy cache functions")
+    # Создаем заглушки
+    class DummyCacheService:
+        async def invalidate_user_data(self, telegram_id):
+            pass
+        async def get_user_data(self, telegram_id):
+            return None
+        async def set_user_data(self, telegram_id, data, ttl=600):
+            pass
+
+    cache_service = DummyCacheService()
+
+    async def get_cached_user_data(telegram_id):
+        return None
+
+    async def invalidate_user_data(telegram_id):
+        pass
+
+# Функции для обратной совместимости
+async def clear_user_cache(telegram_id: int):
+    """Очистить кеш пользователя (обратная совместимость)"""
+    await invalidate_user_data(telegram_id)
+
+
+async def show_start_button(message: Message):
+    """Show language selection immediately for new users"""
+    # Skip the start button and go directly to language selection
+    await show_language_selection(message)
+
+async def show_language_selection(message: Message):
+    """Show language selection for new users"""
+    await message.answer(
+        get_text(Texts.LANGUAGE_SELECTION, 'ru'),
+        reply_markup=language_keyboard()
+    )
+
+
+async def show_agreement(message: Message, lang: str):
+    """Show user agreement"""
+    await message.answer(
+        get_text(Texts.AGREEMENT, lang),
+        reply_markup=agreement_keyboard(lang)
+    )
+
+
+async def show_nickname_request(message: Message, lang: str):
+    """Show nickname request after agreement acceptance"""
+    await message.answer(get_text(Texts.NICKNAME_REQUEST, lang))
+
+
+# Handler for start registration button (deprecated - we now go directly to language selection)
+# @router.callback_query(F.data == "start_registration")
+# async def handle_start_registration(callback: CallbackQuery, state: FSMContext):
+#     """Handle start registration button click"""
+#     await safe_answer_callback(callback)
+#     # Show language selection
+#     await show_language_selection(callback.message)
+
+# Handler for language selection during registration
+@router.callback_query(F.data.in_(["lang_ru", "lang_en"]))
+async def handle_registration_language_selection(callback: CallbackQuery, state: FSMContext):
+    """Handle language selection during registration"""
+    await safe_answer_callback(callback)
+
+    # Check if user already exists
+    db = await get_database()
+    user = await db.get_user(callback.from_user.id)
+
+    if user:
+        # User exists - this is settings language change, skip
+        return
+
+    # New user registration - save language and show agreement
+    lang = 'ru' if callback.data == 'lang_ru' else 'en'
+    await state.update_data(lang=lang)
+    await state.set_state(RegistrationForm.waiting_agreement)
+
+    # Show agreement
+    await show_agreement(callback.message, lang)
+
+
+@router.callback_query(F.data == "accept_agreement")
+async def handle_agreement_acceptance(callback: CallbackQuery, state: FSMContext):
+    """Handle agreement acceptance - create user and go to main menu"""
+    await safe_answer_callback(callback)
+
+    data = await state.get_data()
+    lang = data.get('lang', 'ru')
+    # REFERRAL SYSTEM DISABLED
+    # referral_code = data.get('referral_code')
+
+    # Get Telegram username or use default
+    telegram_username = callback.from_user.username or f"user_{callback.from_user.id}"
+    telegram_id = callback.from_user.id
+
+    # ========== ОБРАБОТКА РЕФЕРЕРА ОТКЛЮЧЕНА ==========
+    # REFERRAL SYSTEM DISABLED - Code commented out
+    # referred_by_user_id = None
+    # if referral_code:
+    #     referrer_telegram_id = decode_referral_code(referral_code)
+    #     if referrer_telegram_id:
+    #         if referrer_telegram_id == telegram_id:
+    #             logger.warning(f"🎁 [REFERRAL] New user {telegram_id} attempted to use their own referral code - ignored")
+    #         else:
+    #             db = await get_database()
+    #             referrer = await db.get_user(referrer_telegram_id)
+    #             if referrer and 'id' in referrer:
+    #                 referred_by_user_id = referrer['id']
+    #                 logger.info(f"🎁 [REFERRAL] User {telegram_id} referred by user_id={referrer['id']}")
+    #             else:
+    #                 logger.warning(f"🎁 [REFERRAL] Referrer not found: telegram_id={referrer_telegram_id}")
+    #     else:
+    #         logger.warning(f"🎁 [REFERRAL] Failed to decode referral code: {referral_code}")
+
+    # Create user in database with Telegram username as nickname
+    db = await get_database()
+    user_id = await db.create_user_if_not_exists(
+        telegram_id=telegram_id,
+        username=callback.from_user.username or "",
+        nickname=telegram_username,
+        lang=lang
+        # referred_by_user_id=None  # REFERRAL DISABLED
+    )
+
+    if not user_id:
+        await callback.message.answer("❌ Ошибка создания пользователя!")
+        await state.clear()
+        return
+
+    # Accept agreement
+    await db.accept_agreement(user_id, lang)
+
+    # Clear all caches to ensure fresh data is loaded
+    await clear_user_cache(telegram_id)
+    try:
+        # Используем унифицированную систему кеширования
+        await invalidate_user_data(telegram_id)
+    except Exception as e:
+        logger.warning(f"Could not invalidate Redis cache: {e}")
+
+    logger.debug(f"User {telegram_id} registered successfully, showing main menu")
+
+    # REFERRAL SYSTEM DISABLED - Discount notification commented out
+    # if referred_by_user_id:
+    #     discount_message = (
+    #         "🎁 <b>Поздравляем!</b>\n\n"
+    #         "Вы были приглашены и получаете <b>скидку 10%</b> на следующую подписку!\n\n"
+    #         if lang == 'ru' else
+    #         "🎁 <b>Congratulations!</b>\n\n"
+    #         "You were invited and get a <b>10% discount</b> on your next subscription!\n\n"
+    #     )
+    #     await callback.message.answer(discount_message, parse_mode="HTML")
+
+    await show_main_menu(callback.message, lang, force_refresh=True, telegram_id=telegram_id)
+    await state.clear()
+
+
+# DEPRECATED: Nickname input is no longer required - using Telegram username instead
+# @router.message(RegistrationForm.waiting_nickname)
+# async def handle_nickname_input(message: Message, state: FSMContext):
+#     """Handle nickname input with enhanced security validation"""
+#     # Проверяем rate limiting для регистрации
+#     # from enhanced_rate_limiter import check_rate_limit, RateLimitType
+#     allowed, error_message = await check_rate_limit(
+#         message.from_user.id,
+#         RateLimitType.REGISTRATION,
+#         "nickname_input"
+#     )
+#
+#     if not allowed:
+#         await message.answer(f"⚠️ {error_message}")
+#         return
+#
+#     # Input validation using InputValidator
+#     validated_nickname = InputValidator.validate_nickname(message.text)
+#
+#     if not validated_nickname:
+#         data = await state.get_data()
+#         lang = data.get('lang', 'ru')
+#         error_msg = "❌ Недопустимый никнейм. Используйте только буквы, цифры и символы _.-" if lang == 'ru' else "❌ Invalid nickname. Use only letters, numbers and _.- symbols"
+#         await message.answer(error_msg)
+#         return
+#
+#     # Additional validation with SecurityValidator for enhanced checks
+#     validator = SecurityValidator()
+#
+#     # Санитизируем ввод
+#     sanitized_nickname = validator.secure_sanitize(validated_nickname, max_length=50)
+#
+#     # Валидируем никнейм с усиленными проверками
+#     is_valid, error_message = validator.validate_nickname(sanitized_nickname)
+#
+#     if not is_valid:
+#         # Логируем попытку ввода недопустимого никнейма
+#         from security_validator import SecurityValidator
+#         SecurityValidator.log_security_event(
+#             "INVALID_NICKNAME_ATTEMPT",
+#             message.from_user.id,
+#             f"Attempted nickname: {message.text[:100]}, Error: {error_message}"
+#         )
+#
+#         await message.answer(f"❌ {error_message}")
+#         return
+#
+#     nickname = sanitized_nickname
+#
+#     data = await state.get_data()
+#     lang = data.get('lang', 'ru')
+#
+#     # Check if nickname is available
+#     db = await get_database()
+#     is_available = await db.is_nickname_available(nickname)
+#
+#     if not is_available:
+#         # Nickname is taken, ask for another one
+#         await message.answer(get_text(Texts.NICKNAME_TAKEN, lang))
+#         return
+#
+#     # Nickname is available, store it and show success message
+#     await state.update_data(nickname=nickname)
+#
+#     # Show success message with continue button
+#     await message.answer(
+#         get_text(Texts.NICKNAME_SAVED_SUCCESS, lang),
+#         reply_markup=continue_keyboard(lang)
+#     )
+#
+#     # Set state for continue button
+#     await state.set_state(RegistrationForm.waiting_continue)
+
+
+# DEPRECATED: Continue button is no longer needed - direct transition after agreement
+# @router.callback_query(F.data == "continue_to_main")
+# # TODO: Функция handle_continue_to_main слишком длинная (73 строк). Рекомендуется разбить на более мелкие функции.
+# async def handle_continue_to_main(callback: CallbackQuery, state: FSMContext):
+#     """Handle continue button to create user and show main menu"""
+#     await safe_answer_callback(callback)
+#
+#     data = await state.get_data()
+#     lang = data.get('lang', 'ru')
+#     nickname = data.get('nickname', '')
+#
+#     logger.debug(f"handle_continue_to_main called for user {callback.from_user.id}")
+#     logger.debug(f"State data: {data}")
+#     logger.debug(f"Nickname: '{nickname}', Lang: '{lang}'")
+#
+#     if not nickname:
+#         logger.error(f"Error: No nickname found in state data for user {callback.from_user.id}")
+#         await callback.message.answer("❌ Ошибка: никнейм не найден!")
+#         await state.clear()
+#         return
+#
+#     # Check if user already exists
+#     db = await get_database()
+#     existing_user = await db.get_user(callback.from_user.id)
+#
+#     if existing_user:
+#         # User already exists, just accept agreement and show main menu
+#         await db.accept_agreement(existing_user['id'], lang)
+#         # Clear all caches to ensure fresh data is loaded
+#         await clear_user_cache(callback.from_user.id)
+#         try:
+#             # Используем унифицированную систему кеширования
+#             await invalidate_user_data(callback.from_user.id)
+#         except Exception as e:
+#             logger.warning(f"Could not invalidate Redis cache: {e}")
+#
+#         # Wait a moment to ensure database operations are committed
+#         import asyncio
+#         await asyncio.sleep(0.1)
+#
+#         logger.debug(f"About to call show_main_menu for existing user {callback.from_user.id}")
+#         await show_main_menu(callback.message, lang, force_refresh=True, telegram_id=callback.from_user.id)
+#         await state.clear()
+#     else:
+#         # Create new user
+#         user_id = await db.create_user_if_not_exists(
+#             telegram_id=callback.from_user.id,
+#             username=callback.from_user.username or '',
+#             nickname=nickname,
+#             lang=lang
+#         )
+#
+#         if user_id:
+#             logger.debug(f"Created user with ID {user_id}, nickname='{nickname}', lang='{lang}'")
+#
+#             # Accept agreement
+#             await db.accept_agreement(user_id, lang)
+#
+#             # Clear all caches to ensure fresh data is loaded with new nickname and language
+#             await clear_user_cache(callback.from_user.id)
+#             try:
+#                 # Используем унифицированную систему кеширования
+#                 await invalidate_user_data(callback.from_user.id)
+#             except Exception as e:
+#                 logger.warning(f"Could not invalidate Redis cache: {e}")
+#
+#             # Wait a moment to ensure database operations are committed
+#             import asyncio
+#             await asyncio.sleep(0.1)
+#
+#             # Show main menu with force refresh to ensure fresh data is loaded
+#             logger.debug(f"About to call show_main_menu for user {callback.from_user.id}")
+#             await show_main_menu(callback.message, lang, force_refresh=True, telegram_id=callback.from_user.id)
+#             await state.clear()
+#         else:
+#             await callback.message.answer("❌ Ошибка при создании пользователя!")
+#             await state.clear()
+
+
+from enhanced_rate_limiter import enhanced_rate_limit
+import time
+import hashlib
+
+# Множество для хранения обработанных сообщений (по хэшу)
+# Используется для гарантии что каждое сообщение обрабатывается только один раз
+_processed_messages = set()
+_processed_messages_timestamps = {}
+_start_lock = asyncio.Lock()  # Блокировка для атомарной проверки дубликатов
+
+def _get_message_hash(message: Message) -> str:
+    """Создает уникальный хэш для сообщения"""
+    unique_string = f"{message.from_user.id}:{message.message_id}:{message.date}"
+    return hashlib.md5(unique_string.encode()).hexdigest()
+
+@router.message(Command("start"))
+# @enhanced_rate_limit("command")  # ВРЕМЕННО ОТКЛЮЧЕН для отладки дубликатов
+async def handle_start_command(message: Message, state: FSMContext):
+    """Handle /start command with registration flow and referral code processing"""
+    metrics.track_message("text", status="received")
+    start_time = time.time()
+    try:
+        metrics.track_command("/start", status="started")
+    import time
+    start_time = time.time()
+    user_id = message.from_user.id
+    message_id = message.message_id
+    current_time = time.time()
+
+    logger.info(f"⏱️ [START] Command received at {current_time:.3f}")
+
+    # Создаем уникальный хэш для сообщения
+    message_hash = _get_message_hash(message)
+
+    # Используем блокировку для атомарной проверки и добавления
+    async with _start_lock:
+        # Проверяем, обрабатывалось ли это сообщение
+        if message_hash in _processed_messages:
+            logger.debug(f"🔇 Skipping duplicate /start (already processed): user_id={user_id}, message_id={message_id}, hash={message_hash[:8]}")
+            return
+
+        # Добавляем хэш в обработанные (внутри блокировки для гарантии атомарности)
+        _processed_messages.add(message_hash)
+        _processed_messages_timestamps[message_hash] = current_time
+
+    # Очищаем старые хэши (старше 60 секунд)
+    if len(_processed_messages) > 100:  # Очистка только если накопилось много записей
+        current_time = time.time()
+        hashes_to_remove = []
+        for hash_key, timestamp in _processed_messages_timestamps.items():
+            if current_time - timestamp > 60:
+                hashes_to_remove.append(hash_key)
+
+        for hash_key in hashes_to_remove:
+            _processed_messages.discard(hash_key)
+            _processed_messages_timestamps.pop(hash_key, None)
+
+        if hashes_to_remove:
+            logger.debug(f"🧹 Cleaned {len(hashes_to_remove)} old message hashes")
+
+    await state.clear()
+    logger.info(f"⏱️ [START] State cleared after {(time.time() - start_time)*1000:.0f}ms")
+
+    # ========== ОБРАБОТКА РЕФЕРАЛЬНОГО КОДА ОТКЛЮЧЕНА ==========
+    # REFERRAL SYSTEM DISABLED - Code commented out
+    # referral_code = None
+    # if message.text and len(message.text.split()) > 1:
+    #     potential_code = message.text.split()[1]
+    #     if potential_code.startswith("REF"):
+    #         is_valid, error_message = validate_referral_code(potential_code, user_id)
+    #         if is_valid:
+    #             referral_code = potential_code
+    #             logger.info(f"🎁 [REFERRAL] Valid referral code detected: {referral_code} for user {user_id}")
+    #         else:
+    #             logger.warning(f"🎁 [REFERRAL] Invalid referral code: {potential_code} - {error_message}")
+    # if referral_code:
+    #     await state.update_data(referral_code=referral_code)
+
+    db = await get_database()
+    logger.info(f"⏱️ [START] DB connection after {(time.time() - start_time)*1000:.0f}ms")
+
+    user = await db.get_user(message.from_user.id)
+    logger.info(f"⏱️ [START] User fetched after {(time.time() - start_time)*1000:.0f}ms")
+
+    logger.debug(f"🔍 User data for {message.from_user.id}: {user}")
+
+    if not user or 'id' not in user:
+        # New user - show start button
+        logger.info(f"⏱️ [START] New user detected after {(time.time() - start_time)*1000:.0f}ms")
+        await show_start_button(message)
+        logger.info(f"⏱️ [START] Total time: {(time.time() - start_time)*1000:.0f}ms")
+    else:
+        # Existing user - check if agreement accepted
+        has_agreement = await db.has_accepted_agreement(user['id'])
+        logger.info(f"⏱️ [START] Agreement checked after {(time.time() - start_time)*1000:.0f}ms")
+
+        if not has_agreement:
+            # User exists but no agreement - show agreement
+            await show_agreement(message, user['lang'])
+            logger.info(f"⏱️ [START] Total time: {(time.time() - start_time)*1000:.0f}ms")
+        else:
+            # User with agreement - show main menu (use cache)
+            await show_main_menu(message, user['lang'])
+            logger.info(f"⏱️ [START] Total time: {(time.time() - start_time)*1000:.0f}ms")
+
+
+# @router.message(F.text == "/help")
+# async def handle_help_command(message: Message, state: FSMContext):
+#     """Handle /help command"""
+#     await state.clear()
+#     await show_main_menu(message, message.from_user.language_code or 'en')
+
+    except Exception as e:
+        metrics.track_command("/start", status="error")
+        metrics.track_error("command_error", "/start")
+        raise
+
+@router.message(F.text == "0000000001")
+async def handle_admin_code(message: Message, state: FSMContext):
+    """Handle special admin code in chat"""
+    metrics.track_message("text", status="received")
+    logger.info(f"Admin code '0000000001' entered by user {message.from_user.id}")
+    try:
+        db = await get_database()
+        result = await db.update_user_role(message.from_user.id, 'admin')
+        logger.info(f"Role update result for user {message.from_user.id}: {result}")
+
+        # Очищаем все кеши пользователя для загрузки свежих данных
+        await clear_user_cache(message.from_user.id)
+        try:
+            await invalidate_user_data(message.from_user.id)
+        except Exception as e:
+            logger.warning(f"Could not invalidate cache: {e}")
+
+        await message.answer(
+            "✅ Вам выдана роль администратора!\n"
+            "Теперь у вас есть доступ к админ-панели.\n"
+            "Используйте /admin для доступа к панели управления."
+        )
+        await state.clear()
+
+        # Отправляем главное меню с принудительным обновлением
+        user = await db.get_user(message.from_user.id)
+        user_lang = user.get('lang', 'ru') if user else 'ru'
+        logger.info(f"User role after update: {user.get('role', 'unknown')}")
+        await show_main_menu(message, user_lang, force_refresh=True)
+
+    except Exception as e:
+        logger.error(f"Error processing admin code for user {message.from_user.id}: {e}")
+        await message.answer("❌ Ошибка при выдаче админ роли")
+
+
+@router.message(F.text.in_(["🏠 Главное меню", "🏠 Main Menu"]))
+async def handle_main_menu_text(message: Message, state: FSMContext):
+    """Handle main menu text command"""
+    metrics.track_message("text", status="received")
+    await state.clear()
+    await show_main_menu(message, message.from_user.language_code or 'en')
+
+
+@router.callback_query(F.data == "back_button")
+# TODO: Функция handle_back_button слишком длинная (208 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_back_button(callback: CallbackQuery, state: FSMContext):
+    """Universal back button handler"""
+    from utils import safe_send_message
+    
+    try:
+        await safe_answer_callback(callback)
+    except Exception as e:
+        logger.debug(f"Ignoring exception: {e}")  # Ignore callback answer errors
+    
+    # Get current state to determine where to go back
+    current_state = await state.get_state()
+    db = await get_database()
+    user = await db.get_user(callback.from_user.id)
+    
+    if not user:
+        # Don't create user here - this should not happen during registration
+        # If we're here, something is wrong with the registration process
+        logger.info(f"Error: User should exist at this point in registration flow for telegram_id {callback.from_user.id}")
+        await safe_send_message(
+            callback,
+            "❌ Ошибка: пользователь не найден. Пожалуйста, начните регистрацию заново.",
+            reply_markup=None
+        )
+        return
+    
+    # Determine where to go back based on current state
+    if current_state == "SendFileForm:select_type":
+        # From send type selection -> main menu
+        await handle_main_menu_button(callback, state)
+    elif current_state == "SettingsForm:change_language":
+        # From language selection -> settings
+        from src.keyboards.inline_keyboards import settings_keyboard
+        await safe_send_message(
+            callback,
+            get_text(Texts.SETTINGS_MENU, user.get('lang', 'ru')),
+            reply_markup=settings_keyboard(user.get('lang', 'ru')),
+            bot=callback.bot
+        )
+        await state.clear()
+    elif current_state == "PaymentForm:waiting_screenshot":
+        # From payment -> subscription options
+        user_info = await db.get_user_subscription_info(callback.from_user.id)
+        if user_info and user_info.get('is_active'):
+            from src.keyboards.inline_keyboards import subscription_options_keyboard
+            subscription = user_info.get('subscription', {})
+            subscription_name = subscription.get('name_ru', '') if user['lang'] == 'ru' else subscription.get('name_en', '')
+            
+            if user['lang'] == 'ru':
+                text = f"💎 У вас активная подписка: {subscription_name}\n\nВыберите действие:"
+            else:
+                text = f"💎 You have an active subscription: {subscription_name}\n\nChoose an action:"
+            
+            await safe_send_message(
+                callback,
+                text,
+                reply_markup=subscription_options_keyboard(user.get('lang', 'ru'), user_info),
+                bot=callback.bot
+            )
+        else:
+            # Back to subscriptions list
+            subscriptions = await db.get_subscriptions()
+            from src.keyboards.inline_keyboards import subscriptions_keyboard
+            await safe_send_message(
+                callback,
+                get_text(Texts.SUBSCRIPTIONS_MENU, user.get('lang', 'ru')),
+                reply_markup=subscriptions_keyboard(subscriptions, user.get('lang', 'ru')),
+                bot=callback.bot
+            )
+        await state.clear()
+    elif current_state == "AdminForm:edit_requisites":
+        # From admin requisites editing -> admin panel
+        from src.keyboards.inline_keyboards import admin_panel_keyboard
+        await safe_send_message(
+            callback,
+            get_text(Texts.ADMIN_PANEL, user.get('lang', 'ru')),
+            reply_markup=admin_panel_keyboard(user.get('lang', 'ru')),
+            bot=callback.bot
+        )
+        await state.clear()
+    elif current_state == "AdminForm:create_promocode":
+        # From promocode creation -> admin panel
+        from src.keyboards.inline_keyboards import admin_panel_keyboard
+        await safe_send_message(
+            callback,
+            get_text(Texts.ADMIN_PANEL, user.get('lang', 'ru')),
+            reply_markup=admin_panel_keyboard(user.get('lang', 'ru')),
+            bot=callback.bot
+        )
+        await state.clear()
+    elif current_state == "AdminForm:create_promocode_discount":
+        # From promocode discount input -> admin panel
+        from src.keyboards.inline_keyboards import admin_panel_keyboard
+        await safe_send_message(
+            callback,
+            get_text(Texts.ADMIN_PANEL, user.get('lang', 'ru')),
+            reply_markup=admin_panel_keyboard(user.get('lang', 'ru')),
+            bot=callback.bot
+        )
+        await state.clear()
+    elif current_state == "PaymentForm:enter_promocode":
+        # From promocode input -> back to payment details or payment method selection
+        data = await state.get_data()
+        subscription_id = data.get('subscription_id')
+        has_discount = data.get('has_discount', False)
+        discount_percent = data.get('discount_percent', 0)
+        payment_method = data.get('payment_method')  # Check if a payment method was already selected
+
+        if subscription_id:
+            subscription = await db.get_subscription(subscription_id)
+            if subscription:
+                # If payment method was already selected, go back to payment details
+                if payment_method and payment_method in ['paypal', 'stripe', 'cashapp', 'apple_pay']:
+                    # Import the handler function
+                    from src.handlers.subscription_handlers import handle_eng_payment_method
+                    # Call the payment method handler to show requisites again
+                    await handle_eng_payment_method(callback, state, payment_method)
+                    return
+
+                # Otherwise, show payment method selection (PayPal, CashApp, etc.)
+                # Check for discount and calculate prices
+                price_usd = subscription.get('price', subscription.get('price_en', 0))
+                if isinstance(price_usd, str):
+                    price_usd = float(price_usd.replace('$', ''))
+                else:
+                    price_usd = float(price_usd)
+
+                if has_discount and discount_percent > 0:
+                    discounted_usd = round(price_usd * (100 - discount_percent) / 100, 2)
+                    subscription_text = f"""
+💎 {subscription['name_en']}
+💰 Price: ${discounted_usd} ({discount_percent}% off from ${price_usd})
+📝 {subscription.get('description_en', '')}
+
+Choose your payment method:
+                    """.strip()
+                else:
+                    subscription_text = f"""
+💎 {subscription['name_en']}
+💰 Price: ${price_usd}
+📝 {subscription.get('description_en', '')}
+
+Choose your payment method:
+                    """.strip()
+
+                # Show payment methods keyboard (PayPal, CashApp, Stripe, Apple Pay)
+                from src.keyboards.inline_keyboards import eng_payment_methods_keyboard
+                keyboard = eng_payment_methods_keyboard(user.get('lang', 'ru'))
+
+                await safe_send_message(
+                    callback,
+                    subscription_text,
+                    reply_markup=keyboard,
+                    bot=callback.bot
+                )
+                await state.set_state(PaymentForm.payment_method)
+                return
+        
+        # If no subscription, go to main menu
+        await handle_main_menu_button(callback, state)
+    elif current_state == "PaymentForm:payment_method":
+        # From payment method -> subscription info
+        data = await state.get_data()
+        subscription_id = data.get('subscription_id')
+        
+        if subscription_id:
+            subscription = await db.get_subscription(subscription_id)
+            if subscription:
+                name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+                price_key = 'price_ru' if user['lang'] == 'ru' else 'price_en'
+                description_key = 'description_ru' if user['lang'] == 'ru' else 'description_en'
+                
+                if user.get('lang', 'ru') == 'ru':
+                    subscription_text = format_text(
+                        Texts.SUBSCRIPTION_INFO,
+                        user.get('lang', 'ru'),
+                        name=subscription.get(name_key, ''),
+                        beats_limit=subscription.get('beats_limit', 0),
+                        loops_limit=subscription.get('loops_limit', 0),
+                        description=subscription.get(description_key, '')
+                    )
+                else:
+                    subscription_text = format_text(
+                        Texts.SUBSCRIPTION_INFO,
+                        user.get('lang', 'ru'),
+                        name=subscription.get(name_key, ''),
+                        price=subscription.get(price_key, subscription.get('price', '0')),
+                        beats_limit=subscription.get('beats_limit', 0),
+                        loops_limit=subscription.get('loops_limit', 0),
+                        description=subscription.get(description_key, '')
+                    )
+                
+                from src.keyboards.inline_keyboards import subscription_info_keyboard
+                await safe_send_message(
+                    callback,
+                    subscription_text,
+                    reply_markup=subscription_info_keyboard(subscription['id'], user.get('lang', 'ru')),
+                    bot=callback.bot
+                )
+                await state.clear()
+                return
+        
+        # If no subscription, go to subscriptions list
+        subscriptions = await db.get_subscriptions()
+        from src.keyboards.inline_keyboards import subscriptions_keyboard
+        await safe_send_message(
+            callback,
+            get_text(Texts.SUBSCRIPTIONS_MENU, user.get('lang', 'ru')),
+            reply_markup=subscriptions_keyboard(subscriptions, user.get('lang', 'ru')),
+            bot=callback.bot
+        )
+        await state.clear()
+    elif current_state == "PaymentForm:screenshot":
+        # From screenshot -> payment method
+        data = await state.get_data()
+        subscription_id = data.get('subscription_id')
+        
+        if subscription_id:
+            subscription = await db.get_subscription(subscription_id)
+            if subscription:
+                name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+                price_key = 'price_ru' if user['lang'] == 'ru' else 'price_en'
+                
+                if user['lang'] == 'ru':
+                    text = f"""
+💎 Подписка: {subscription[name_key]}
+💰 Цена: {subscription[price_key]}
+
+Нажмите "Оплата звёздами" для оплаты
+                    """.strip()
+                else:
+                    text = f"""
+💎 Subscription: {subscription[name_key]}
+💰 Price: {subscription[price_key]}
+
+Click "Show Payment Details" to pay
+                    """.strip()
+                
+                from src.keyboards.inline_keyboards import subscription_payment_keyboard
+                
+                await safe_send_message(
+                    callback,
+                    text,
+                    reply_markup=subscription_payment_keyboard(user.get('lang', 'ru')),
+                    bot=callback.bot
+                )
+                await state.set_state(PaymentForm.payment_method)
+                return
+        
+        # If no subscription, go to main menu
+        await handle_main_menu_button(callback, state)
+    else:
+        # Default: go to main menu
+        await handle_main_menu_button(callback, state)
+
+
+# Back button handlers
+@router.callback_query(F.data == "back_to_send_type")
+async def back_to_send_type(callback: CallbackQuery, state: FSMContext):
+    """Go back to send type selection"""
+    from database_postgresql_pgbouncer import Database, get_database
+    
+    await safe_answer_callback(callback)
+    
+    # Clear current state
+    await state.clear()
+    
+    # Show send type keyboard
+    db = await get_database()
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+    
+    from src.keyboards.inline_keyboards import send_type_keyboard
+    await safe_edit_message_text(callback, 
+        get_text(Texts.CHOOSE_TYPE, user.get('lang', 'ru')),
+        reply_markup=send_type_keyboard(user.get('lang', 'ru'))
+    )
+
+
+@router.callback_query(F.data == "back_to_artists")
+async def back_to_artists(callback: CallbackQuery, state: FSMContext):
+    """Go back to artists selection"""
+    from database_postgresql_pgbouncer import Database, get_database
+    
+    await safe_answer_callback(callback)
+    
+    # Get current state data
+    data = await state.get_data()
+    file_type = data.get('file_type')
+    
+    if not file_type:
+        # If no file type, go back to send type
+        await back_to_send_type(callback, state)
+        return
+    
+    # Show artists keyboard
+    db = await get_database()
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+
+    artists = await db.get_artists_with_access(user['id'])
+    from src.keyboards.inline_keyboards import artists_keyboard_paginated, main_menu_button
+
+    if file_type == 'beats':
+        text = get_text(Texts.CHOOSE_ARTIST, user.get('lang', 'ru'))
+    else:
+        text = get_text(Texts.CHOOSE_PRODUCER, user.get('lang', 'ru'))
+
+    # Store artists in state for pagination
+    await state.update_data(all_artists=artists)
+
+    # Use paginated keyboard
+    keyboard = artists_keyboard_paginated(artists, user.get('lang', 'ru'), page=1)
+    # Add main menu button
+    keyboard.inline_keyboard.append([main_menu_button(user.get('lang', 'ru'))])
+
+    await safe_edit_message_text(callback,
+        text,
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data == "back_to_producers")
+async def back_to_producers(callback: CallbackQuery, state: FSMContext):
+    """Go back to producers selection"""
+    from database_postgresql_pgbouncer import Database, get_database
+
+    await safe_answer_callback(callback)
+
+    # Get current state data
+    data = await state.get_data()
+    file_type = data.get('file_type')
+    artist_id = data.get('artist_id')
+
+    if not file_type or not artist_id:
+        # If no data, go back to artists
+        await back_to_artists(callback, state)
+        return
+
+    # Show producers keyboard
+    db = await get_database()
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+
+    producers = await db.get_producers_with_access(user['id'])
+    from src.keyboards.inline_keyboards import producers_keyboard_paginated, main_menu_button
+
+    # Store producers in state for pagination
+    await state.update_data(all_producers=producers)
+
+    # Use paginated keyboard
+    keyboard = producers_keyboard_paginated(producers, user.get('lang', 'ru'), page=1)
+    # Add main menu button
+    keyboard.inline_keyboard.append([main_menu_button(user.get('lang', 'ru'))])
+
+    await safe_edit_message_text(callback,
+        get_text(Texts.CHOOSE_PRODUCER, user.get('lang', 'ru')),
+        reply_markup=keyboard
+    )
+
+
+# TODO: Функция build_main_menu_data_fast слишком длинная (67 строк). Рекомендуется разбить на более мелкие функции.
+async def build_main_menu_data_fast(telegram_id: int, lang: str, force_refresh: bool = False):
+    """FAST version of build_main_menu_data with caching and minimal DB calls"""
+    import time
+    start_time = time.time()
+
+    # Выносим тяжелые операции в фоновые задачи для ускорения ответа
+    async def heavy_cache_operations():
+        """Тяжелые операции с кешем в фоне"""
+        try:
+            if force_refresh:
+                await clear_user_cache(telegram_id)
+                # Объединяем множественные вызовы в один
+                await invalidate_user_data(telegram_id)
+        except Exception as e:
+            logger.warning(f"Cache operations failed: {e}")
+
+    # Запускаем кеш операции в фоне, не ждем их завершения
+    if force_refresh:
+        asyncio.create_task(heavy_cache_operations())
+
+    # Быстро получаем данные из БД
+    from database_postgresql_pgbouncer import Database, get_database
+    db = await get_database()
+    logger.info(f"⏱️ [BUILD_MENU] DB connection in {(time.time() - start_time)*1000:.0f}ms")
+
+    logger.debug(f"build_main_menu_data_fast called for {telegram_id}")
+
+    # OPTIMIZED: Use get_user_subscription_info directly - it calls get_user internally
+    # This reduces 2 DB calls to 1
+    user_info = await db.get_user_subscription_info(telegram_id, force_refresh=force_refresh)
+    logger.info(f"⏱️ [BUILD_MENU] User info fetched in {(time.time() - start_time)*1000:.0f}ms")
+
+    # If user doesn't exist, create them
+    if not user_info:
+        logger.info(f"User {telegram_id} not found, creating new user")
+        user_id = await db.create_user_if_not_exists(
+            telegram_id=telegram_id,
+            username='',
+            nickname=f"User{telegram_id}",
+            lang=lang
+        )
+        if not user_id:
+            logger.error(f"Failed to create user for telegram_id {telegram_id}")
+            return None
+
+        # After creating user, get their info
+        user_info = await db.get_user_subscription_info(telegram_id, force_refresh=True)
+
+    if user_info:
+        # Debug: Print user data to see what we're getting
+        user = user_info.get('user', {})
+
+        # IMPORTANT: Override the language from cached data with the passed parameter
+        # This ensures we always use the correct language
+        logger.info(f"User data for {telegram_id}: DB lang='{user.get('lang', '')}', passed lang='{lang}'")
+        if lang and lang != user.get('lang'):
+            logger.warning(f"Language mismatch! DB has '{user.get('lang')}' but using passed '{lang}'")
+            user['lang'] = lang  # Use the passed language parameter
+            user_info['user'] = user
+
+        # DON'T cache if we're forcing refresh or if language was overridden
+        if not force_refresh and lang == user.get('lang'):
+            try:
+                await cache_service.set_user_data(telegram_id, user_info, ttl=600)
+            except Exception as e:
+                logger.debug(f"Cache operation failed: {e}")
+    else:
+        # This should not happen in normal flow, but handle gracefully
+        logger.error(f"Error: No user data found for telegram_id {telegram_id}")
+        logger.error(f"Error: This should not happen during registration flow")
+        
+        # Let's try to get user directly from database to debug
+        try:
+            direct_user = await db._get_user_direct(telegram_id)
+            logger.debug(f"Direct user query result: {direct_user}")
+        except Exception as e:
+            logger.debug(f"Direct user query failed: {e}")
+        
+        return None
+    
+    user = user_info['user']
+
+    # ULTRA-OPTIMIZED: Skip role check for /start to improve performance
+    # Role will be checked lazily when user clicks admin buttons
+    # For most users (non-admins), this saves 1 DB query
+
+    # Check if user is in the role field directly (available in user data)
+    user_role = user.get('role', 'user')
+
+    # Determine permissions based on cached role (no DB calls)
+    is_super_admin = (user_role == 'super_admin')
+    is_admin = (user_role in ['admin', 'super_admin'])
+    is_moderator = (user_role in ['moderator', 'admin', 'super_admin'])
+    user_is_admin = is_admin or is_super_admin
+
+    # Load admin user from config (no longer hardcoded)
+    from config import config
+    if config.ADMIN_PANEL_ENABLED and telegram_id == config.ADMIN_USER_ID:
+        user_is_admin = True
+        user_role = 'admin'
+
+    # Fast A&R check: A&R access = subscription_id == 3
+    has_ar_access = user.get('subscription_id') == 3
+
+    logger.debug(f"User {telegram_id} role from user data: {user_role}, is_admin: {user_is_admin}")
+
+    result = await build_menu_text_and_keyboard(user_info, user_is_admin, has_ar_access, user_role, lang)
+    logger.info(f"⏱️ [BUILD_MENU] Total build time: {(time.time() - start_time)*1000:.0f}ms")
+    return result
+
+
+async def build_main_menu_data(telegram_id: int, lang: str, force_refresh: bool = False):
+    """Build main menu data - OPTIMIZED version with minimal DB calls"""
+    logger.debug(f"build_main_menu_data called for {telegram_id}, lang='{lang}', force_refresh={force_refresh}")
+    # Use fast version for better performance
+    return await build_main_menu_data_fast(telegram_id, lang, force_refresh)
+
+
+# TODO: Функция build_menu_text_and_keyboard слишком длинная (61 строк). Рекомендуется разбить на более мелкие функции.
+async def build_menu_text_and_keyboard(user_info, user_is_admin, has_ar_access, user_role, lang=None):
+    """Build menu text and keyboard from prepared data"""
+    user = user_info['user']
+
+    # Use provided language or fall back to user's language
+    display_lang = lang or user.get('lang', 'ru')
+    logger.info(f"🎨 [MENU_BUILD] Building menu: passed lang={lang}, user lang={user.get('lang')}, using display_lang={display_lang}")
+
+    # Check if user is a partner
+    is_partner = user.get('role') == 'partner'
+
+    # Build text
+    if user_info:
+        subscription = user_info.get('subscription', {})
+
+        # Always show user info, even without subscription
+        if True:  # Always show user info
+            # Format subscription info
+            if subscription:
+                subscription_name = subscription.get('name_ru', '') if display_lang == 'ru' else subscription.get('name_en', '')
+
+                # Format expiry date
+                expiry_text = ""
+
+                # Fast check: subscription ID 1 is permanent
+                if subscription.get('id') == 1:
+                    expiry_text = "♾️" if display_lang == 'ru' else "♾️"
+                elif user_info.get('expiry_date'):
+                    from datetime import datetime
+                    import pytz
+                    try:
+                        # Часовой пояс Москвы
+                        msk_tz = pytz.timezone('Europe/Moscow')
+
+                        # Парсим дату из БД
+                        expiry_date = datetime.fromisoformat(user_info['expiry_date'])
+
+                        # Конвертируем в МСК
+                        if expiry_date.tzinfo is not None:
+                            expiry_date_msk = expiry_date.astimezone(msk_tz)
+                        else:
+                            # Считаем что дата в UTC
+                            utc_tz = pytz.UTC
+                            expiry_date_utc = utc_tz.localize(expiry_date)
+                            expiry_date_msk = expiry_date_utc.astimezone(msk_tz)
+
+                        # Текущее время по МСК
+                        now_msk = datetime.now(msk_tz)
+
+                        if expiry_date_msk < now_msk:
+                            expiry_text = "❌ Истекла" if display_lang == 'ru' else "❌ Expired"
+                        else:
+                            # Форматируем дату в московском времени (без метки МСК)
+                            expiry_text = f"{expiry_date_msk.strftime('%d.%m.%Y %H:%M')}"
+                    except Exception as e:
+                        logger.error(f"Error parsing expiry date: {e}")
+                        expiry_text = "❌ Ошибка" if display_lang == 'ru' else "❌ Error"
+                else:
+                    expiry_text = "❌ Не активна" if display_lang == 'ru' else "❌ Not active"
+            else:
+                # No subscription
+                subscription_name = "Бесплатный" if display_lang == 'ru' else "Free"
+                expiry_text = "♾️" if display_lang == 'ru' else "♾️"
+
+            # ИСПРАВЛЕНИЕ: Получаем актуальные лимиты (включая кастомные) через get_user_limits
+            db = await get_database()
+            user_limits = await db.get_user_limits(user.get('telegram_id'))
+
+            # Get limits from get_user_limits (which includes custom limits)
+            beats_limit = user_limits.get('beats_limit', subscription.get('beats_limit', 0) if subscription else 2)
+            loops_limit = user_limits.get('loops_limit', subscription.get('loops_limit', 0) if subscription else 2)
+
+            logger.debug(f"📊 build_menu_text_and_keyboard user_limits: beats={beats_limit}, loops={loops_limit}")
+
+            # Create user info block
+            if display_lang == 'ru':
+                # Add role display only for administrators
+                role_display = ""
+                if user_role and user_role in ['moderator', 'admin', 'super_admin']:
+                    role_icons = {
+                        'moderator': '🛡️ Модератор',
+                        'admin': '👑 Администратор',
+                        'super_admin': '⚡ Супер-администратор'
+                    }
+                    role_display = f"\n🔐 Статус: {role_icons.get(user_role, user_role)}"
+
+                # Use bits_used/loops_used if available, otherwise calculate from beats_left
+                if 'bits_used' in user_limits:
+                    beats_used = user_limits.get('bits_used', 0)
+                else:
+                    beats_left = user_limits.get('beats_left', 0)
+                    beats_used = beats_limit - beats_left
+
+                if 'loops_used' in user_limits:
+                    loops_used = user_limits.get('loops_used', 0)
+                else:
+                    loops_left = user_limits.get('loops_left', 0)
+                    loops_used = loops_limit - loops_left
+
+                user_info_text = f"""
+👤 Ник: {user.get('nickname', '')}
+🎵 Лимиты:
+• <b>Биты: {beats_used}/{beats_limit}</b>
+• <b>Лупы: {loops_used}/{loops_limit}</b>
+💎 Подписка: {subscription_name}
+⏳ Статус: {expiry_text}{role_display}
+                """.strip()
+            else:
+                # Add role display only for administrators
+                role_display = ""
+                if user_role and user_role in ['moderator', 'admin', 'super_admin']:
+                    role_icons = {
+                        'moderator': '🛡️ Moderator',
+                        'admin': '👑 Administrator',
+                        'super_admin': '⚡ Super Administrator'
+                    }
+                    role_display = f"\n🔐 Status: {role_icons.get(user_role, user_role)}"
+
+                # Use bits_used/loops_used if available, otherwise calculate from beats_left
+                if 'bits_used' in user_limits:
+                    beats_used = user_limits.get('bits_used', 0)
+                else:
+                    beats_left = user_limits.get('beats_left', 0)
+                    beats_used = beats_limit - beats_left
+
+                if 'loops_used' in user_limits:
+                    loops_used = user_limits.get('loops_used', 0)
+                else:
+                    loops_left = user_limits.get('loops_left', 0)
+                    loops_used = loops_limit - loops_left
+
+                user_info_text = f"""
+👤 Nickname: {user.get('nickname', '')}
+🎵 Limits:
+• <b>Beats: {beats_used}/{beats_limit}</b>
+• <b>Loops: {loops_used}/{loops_limit}</b>
+💎 Subscription: {subscription_name}
+⏳ Status: {expiry_text}{role_display}
+                """.strip()
+            
+            full_text = f"{user_info_text}\n\n{get_text(Texts.MAIN_MENU, display_lang)}"
+        else:
+            full_text = get_text(Texts.MAIN_MENU, display_lang)
+    else:
+        full_text = get_text(Texts.MAIN_MENU, display_lang)
+    
+    return {
+        'text': full_text,
+        'keyboard': main_menu_keyboard(display_lang, user_is_admin, has_ar_access, user_info, is_partner),
+        'user_is_admin': user_is_admin,
+        'has_ar_access': has_ar_access,
+        'is_partner': is_partner,
+        'user_info': user_info
+    }
+
+
+# Кеш file_id для главного меню (для оптимизации)
+_main_menu_photo_file_id = None
+
+async def show_main_menu(message: Message, lang: str, force_refresh: bool = False, telegram_id: int = None):
+    """Show main menu with user info (OPTIMIZED with file_id caching and FAST text-only response)"""
+    import time
+    start_time = time.time()
+    global _main_menu_photo_file_id
+    from aiogram.types import FSInputFile
+    import os
+
+    # Use provided telegram_id or fall back to message.from_user.id
+    user_id = telegram_id if telegram_id is not None else message.from_user.id
+    logger.debug(f"show_main_menu called for user {user_id}, lang='{lang}', force_refresh={force_refresh}")
+    # Используем menu_service для загрузки свежих данных (включая кастомные лимиты)
+    from src.services.menu_service import menu_service
+    menu_data = await menu_service.build_main_menu_data(user_id, lang)
+    logger.info(f"⏱️ [MENU] Menu data built in {(time.time() - start_time)*1000:.0f}ms")
+
+    if not menu_data:
+        # Fallback if menu data is not available
+        await safe_send_message(
+            message,
+            "❌ Ошибка загрузки меню. Попробуйте позже.",
+            reply_markup=None
+        )
+        return
+
+    # Отправляем сообщение с картинкой главного меню через photo_cache
+    before_send = time.time()
+
+    sent_message = await photo_cache.send_photo(
+        message=message,
+        file_path=photo_cache.MAIN_MENU_PHOTO,
+        caption=menu_data['text'],
+        reply_markup=menu_data['keyboard'],
+        parse_mode='HTML'
+    )
+
+    if sent_message:
+        logger.info(f"⏱️ [MENU] Photo message sent in {(time.time() - before_send)*1000:.0f}ms")
+    else:
+        logger.warning(f"Main menu image not found, sending text only")
+        # Отправляем текст без фото
+        await safe_send_message(
+            message,
+            menu_data['text'],
+            reply_markup=menu_data['keyboard']
+        )
+        logger.info(f"⏱️ [MENU] Text message sent in {(time.time() - before_send)*1000:.0f}ms")
+
+    logger.info(f"⏱️ [MENU] Total show_main_menu time: {(time.time() - start_time)*1000:.0f}ms")
+
+
+@router.callback_query(F.data == "back_to_main")
+async def back_to_main(callback: CallbackQuery, state: FSMContext):
+    """Return to main menu"""
+    from database_postgresql_pgbouncer import Database, get_database
+
+    # Clear cache before getting user data to ensure fresh language
+    await clear_user_cache(callback.from_user.id)
+    await invalidate_user_data(callback.from_user.id)
+
+    db = await get_database()
+    # Use cache for better performance
+    logger.info(f"📍 [MAIN_MENU] Getting user for {callback.from_user.id}")
+    user = await db.get_user(callback.from_user.id)
+    lang = user.get('lang', 'ru') if user else 'ru'
+    logger.info(f"📍 [MAIN_MENU] User lang from DB: {lang} (user exists: {user is not None})")
+
+    # Используем menu_service для загрузки свежих данных (включая кастомные лимиты)
+    logger.info(f"📍 [MAIN_MENU] Building menu with lang={lang}")
+    from src.services.menu_service import menu_service
+    menu_data = await menu_service.build_main_menu_data(callback.from_user.id, lang)
+
+    if not menu_data:
+        await safe_edit_message(
+            callback.message,
+            "❌ Ошибка загрузки меню. Попробуйте позже.",
+            reply_markup=None
+        )
+        return
+
+    # Используем photo_cache для отправки главного меню с фото
+    from src.services.photo_cache_service import photo_cache
+
+    sent_message = await photo_cache.send_or_edit_photo(
+        callback_or_message=callback,
+        file_path=photo_cache.MAIN_MENU_PHOTO,
+        caption=menu_data['text'],
+        reply_markup=menu_data['keyboard'],
+        parse_mode='HTML'
+    )
+
+    if not sent_message:
+        # Fallback: отправляем текст без фото
+        await safe_edit_message(
+            callback.message,
+            menu_data['text'],
+            reply_markup=menu_data['keyboard']
+        )
+
+
+@router.callback_query(F.data == "main_menu")
+async def handle_main_menu_button(callback: CallbackQuery, state: FSMContext):
+    """Handle main menu button"""
+    from database_postgresql_pgbouncer import Database, get_database
+
+    # Автоматическая очистка чата теперь происходит через декоратор @track_chat_history
+
+    await state.clear()
+
+    # Clear cache before getting user data to ensure fresh language
+    await clear_user_cache(callback.from_user.id)
+    await invalidate_user_data(callback.from_user.id)
+
+    db = await get_database()
+    # Use cache for better performance
+    logger.info(f"📍 [MAIN_MENU] Getting user for {callback.from_user.id}")
+    user = await db.get_user(callback.from_user.id)
+    lang = user.get('lang', 'ru') if user else 'ru'
+    logger.info(f"📍 [MAIN_MENU] User lang from DB: {lang} (user exists: {user is not None})")
+
+    # Используем menu_service для загрузки свежих данных (включая кастомные лимиты)
+    logger.info(f"📍 [MAIN_MENU] Building menu with lang={lang}")
+    from src.services.menu_service import menu_service
+    menu_data = await menu_service.build_main_menu_data(callback.from_user.id, lang)
+
+    if not menu_data:
+        await safe_edit_message(
+            callback.message,
+            "❌ Ошибка загрузки меню. Попробуйте позже.",
+            reply_markup=None
+        )
+        return
+
+    # Используем photo_cache для отправки главного меню с фото
+    from src.services.photo_cache_service import photo_cache
+
+    sent_message = await photo_cache.send_or_edit_photo(
+        callback_or_message=callback,
+        file_path=photo_cache.MAIN_MENU_PHOTO,
+        caption=menu_data['text'],
+        reply_markup=menu_data['keyboard'],
+        parse_mode='HTML'
+    )
+
+    if not sent_message:
+        # Fallback: отправляем текст без фото
+        await safe_edit_message(
+            callback.message,
+            menu_data['text'],
+            reply_markup=menu_data['keyboard']
+        )
+
+
+@router.callback_query(F.data == "refresh_profile")
+async def handle_refresh_profile(callback: CallbackQuery, state: FSMContext):
+    """Handle refresh profile button press - works as 'refresh' to main menu"""
+    try:
+        await safe_answer_callback(callback, "🔄 Обновляем профиль..." if callback.from_user.language_code == 'ru' else "🔄 Refreshing profile...")
+    except Exception as e:
+        logger.debug(f"Ignoring exception: {e}")  # Ignore timeout errors
+    
+    # Автоматическая очистка чата теперь происходит через декоратор @track_chat_history
+    
+    await state.clear()
+    
+    # Получаем АКТУАЛЬНЫЕ данные из БД
+    db = await get_database()
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await callback.message.answer("❌ Пользователь не найден!")
+        return
+    
+    lang = user['lang']
+    
+    # Убрано сообщение о времени для супер админа
+
+    # ГЛАВНОЕ ИЗМЕНЕНИЕ: Используем safe_edit_message и menu_service для получения свежих данных
+    from src.services.menu_service import menu_service
+    menu_data = await menu_service.build_main_menu_data(callback.from_user.id, lang)
+    
+    if not menu_data:
+        from utils import safe_edit_message
+        await safe_edit_message(
+            callback.message,
+            "❌ Ошибка загрузки меню. Попробуйте позже.",
+            reply_markup=None
+        )
+        return
+    
+    from utils import safe_edit_message
+    await safe_edit_message(
+        callback.message,
+        menu_data['text'],
+        reply_markup=menu_data['keyboard']
+    )
+
+
+async def show_main_menu_as_new_message(message: Message, lang: str, force_refresh: bool = False):
+    """Show main menu as NEW message (for refresh functionality)"""
+    from aiogram.types import FSInputFile
+    import pathlib
+
+    # Используем menu_service для загрузки свежих данных (включая кастомные лимиты)
+    from src.services.menu_service import menu_service
+    menu_data = await menu_service.build_main_menu_data(message.from_user.id, lang)
+
+    if not menu_data:
+        await message.answer(
+            "❌ Ошибка загрузки меню. Попробуйте позже.",
+            reply_markup=None
+        )
+        return
+
+    # Отправляем НОВОЕ сообщение с фото через photo_cache
+    sent_message = await photo_cache.send_photo(
+        message=message,
+        file_path=photo_cache.MAIN_MENU_PHOTO,
+        caption=menu_data['text'],
+        reply_markup=menu_data['keyboard'],
+        parse_mode='HTML'
+    )
+
+    if not sent_message:
+        logger.warning(f"Main menu image not found, sending text only")
+        await message.answer(
+            menu_data['text'],
+            reply_markup=menu_data['keyboard']
+        )

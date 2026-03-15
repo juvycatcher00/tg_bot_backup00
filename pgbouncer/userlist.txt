@@ -1,0 +1,7 @@
+; PgBouncer userlist - md5 authentication
+; Format: "username" "md5<hash>"
+; hash = md5(password + username)
+
+"juvycatcher" "md5d23b31cacc11d433ebb5458db790ca12"
+"postgres" "md5ac2b4bf180c7a2a29b6d3dfd5c393d6d"
+"pgbouncer" "stats"

@@ -1,0 +1,36 @@
+#!/bin/bash
+# Bot management tool
+
+case "$1" in
+    status)
+        ps aux | grep -E "python.*main.py" | grep -v grep
+        ;;
+    start)
+        cd /home/juvycatcher/projects/main_bot
+        source venv312/bin/activate
+        nohup python3 main.py > bot_output.log 2>&1 &
+        echo "✅ Bot started with PID: $(pgrep -f python.*main.py)"
+        ;;
+    stop)
+        pkill -f "python.*main.py"
+        echo "✅ Bot stopped"
+        ;;
+    restart)
+        /home/juvycatcher/projects/main_bot/scripts/restart_bot.sh
+        ;;
+    logs)
+        tail -f /home/juvycatcher/projects/main_bot/logs/detailed.log
+        ;;
+    monitor)
+        /home/juvycatcher/projects/main_bot/scripts/monitor_bot.sh
+        ;;
+    help|*)
+        echo "Usage: bot {status|start|stop|restart|logs|monitor}"
+        echo "  status  - Show bot process status"
+        echo "  start   - Start the bot"
+        echo "  stop    - Stop the bot"
+        echo "  restart - Restart the bot"
+        echo "  logs    - Show live logs"
+        echo "  monitor - Monitor bot status"
+        ;;
+esac

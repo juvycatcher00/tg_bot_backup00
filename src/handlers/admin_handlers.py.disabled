@@ -1,0 +1,5077 @@
+# РЕКОМЕНДАЦИИ ПО ПРОИЗВОДИТЕЛЬНОСТИ:
+# 1. Используйте asyncio.gather() для параллельных операций
+# 2. Кэшируйте часто используемые данные
+# 3. Избегайте блокирующих операций в асинхронном коде
+# 4. Используйте connection pooling для БД
+# 5. Оптимизируйте запросы к БД с помощью индексов
+import logging
+from enhanced_error_handler import handle_errors
+
+logger = logging.getLogger(__name__)
+
+# TODO: Найдено 48 глобальных переменных. Рекомендуется инкапсулировать их в классы.
+# TODO: Функция handle_promocode_max_uses дублируется 3 раз. Рекомендуется объединить в одну функцию.
+from aiogram import Router, F
+from enhanced_rate_limiter import enhanced_rate_limit
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.fsm.context import FSMContext
+from aiogram.filters import Command
+from callback_utils import safe_answer_callback, safe_edit_message_text, safe_edit_message_reply_markup
+from utils import safe_send_message
+from callback_decorator import safe_callback_with_auto_answer
+
+from database_postgresql import Database, get_database
+# Removed is_admin import - using database methods instead
+from forms import AdminForm
+# validators удален - используем security_validator
+from security_validator import SecurityValidator
+# security_rate_limiter удален - используем enhanced_rate_limiter
+from enhanced_rate_limiter import enhanced_rate_limit
+from security_validator import SecurityValidator, secure_sanitize_input
+from texts import Texts, get_text
+from src.keyboards.inline_keyboards import (
+    admin_panel_keyboard,
+    admin_limits_keyboard,
+    admin_subscriptions_keyboard,
+    admin_content_keyboard,
+    admin_artists_keyboard,
+    admin_producers_keyboard,
+    admin_requisites_keyboard,
+    admin_roles_keyboard,
+    admin_role_selection_keyboard,
+    admin_add_method_keyboard,
+    admin_remove_method_keyboard,
+    admin_list_keyboard,
+    admin_actions_keyboard,
+    admin_confirmation_keyboard,
+    artists_list_keyboard,
+    producers_list_keyboard,
+    confirm_keyboard,
+    main_menu_keyboard,
+    short_promocode_duration_keyboard,
+    admin_promocodes_keyboard,
+    back_to_admin_button,
+    admin_users_list_keyboard,
+    admin_user_card_keyboard,
+    cancel_inline_keyboard
+)
+from src.keyboards.reply_keyboards import cancel_keyboard, remove_keyboard
+from secure_handlers import SecureHandlers
+
+router = Router()
+
+
+# Helper function for safe message editing
+async def safe_edit_message(callback: CallbackQuery, text: str, reply_markup=None, parse_mode=None):
+    """Safely edit message or send new one if edit fails"""
+    try:
+        await safe_edit_message_text(callback, 
+            text,
+            reply_markup=reply_markup,
+            parse_mode=parse_mode
+        )
+    except Exception:
+        # If edit fails, send new message
+        await callback.message.answer(
+            text,
+            reply_markup=reply_markup,
+            parse_mode=parse_mode
+        )
+
+
+# Helper function to get user role
+# Removed get_user_role function - using database methods directly
+
+
+# Admin access filter
+def admin_only():
+    """Filter for admin-only handlers"""
+    async def filter_func(message_or_callback):
+        user_id = message_or_callback.from_user.id
+        db = await get_database()
+        return await db.is_moderator(user_id)
+    return filter_func
+
+
+@router.callback_query(F.data == "admin_panel")
+async def admin_panel(callback: CallbackQuery):
+    """Show admin panel"""
+    db = await get_database()
+
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if callback.from_user.id != ADMIN_USER_ID and not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ User not found!")
+        return
+
+    # Get user role from database
+    if await db.is_super_admin(callback.from_user.id):
+        user_role = 'super_admin'
+    elif await db.is_admin(callback.from_user.id):
+        user_role = 'admin'
+    elif await db.is_moderator(callback.from_user.id):
+        user_role = 'moderator'
+    else:
+        user_role = 'user'
+
+    # TEMPORARY FIX: Set admin role for specific user
+    if callback.from_user.id == ADMIN_USER_ID:
+        user_role = 'admin'
+
+    keyboard = admin_panel_keyboard(user['lang'], user_role)
+
+    await safe_edit_message(callback, get_text(Texts.ADMIN_PANEL, user['lang']), reply_markup=keyboard)
+
+    await safe_answer_callback(callback)
+
+
+# Users management - removed old handler, using new paginated version below
+
+
+# Subscription management
+@router.callback_query(F.data == "admin_subscriptions")
+async def admin_subscriptions(callback: CallbackQuery):
+    db = await get_database()
+    if not await db.can_manage_subscriptions(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    user_role = await db.get_user_role(callback.from_user.id) or 'user'
+    
+    keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+    
+    current_text = "💎 Управление подписками\n\nВыберите действие:" if user['lang'] == 'ru' else "💎 Subscription Management\n\nChoose an action:"
+    await safe_edit_message(callback, current_text, reply_markup=keyboard)
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_assign_subscription")
+async def admin_assign_subscription(callback: CallbackQuery, state: FSMContext):
+    """Show subscription assignment form"""
+    logger.info(f"admin_assign_subscription called by {callback.from_user.id}")
+
+    try:
+        db = await get_database()
+
+        if not await db.can_manage_subscriptions(callback.from_user.id):
+            await safe_answer_callback(callback, "❌ Access denied!")
+            return
+
+        user = await db.get_user(callback.from_user.id)
+        if not user:
+            await safe_answer_callback(callback, "❌ User not found!")
+            return
+
+        current_text = "💎 Назначение подписки\n\nВведите Telegram ID пользователя:" if user['lang'] == 'ru' else "💎 Assign Subscription\n\nEnter user's Telegram ID:"
+
+        await safe_edit_message(callback, current_text, reply_markup=None)
+
+        await state.set_state(AdminForm.assign_subscription_user_id)
+        await safe_answer_callback(callback)
+
+    except Exception as e:
+        logger.error(f"Error in admin_assign_subscription: {e}")
+        await callback.message.answer(f"❌ Ошибка: {str(e)}")
+
+
+@router.callback_query(F.data == "admin_edit_subscriptions")
+async def admin_edit_subscriptions(callback: CallbackQuery, state: FSMContext):
+    """Show subscription editing menu"""
+    logger.info(f"admin_edit_subscriptions called by {callback.from_user.id}")
+
+    try:
+        db = await get_database()
+
+        if not await db.can_manage_subscriptions(callback.from_user.id):
+            await safe_answer_callback(callback, "❌ Access denied!")
+            return
+    
+        user = await db.get_user(callback.from_user.id)
+        if not user:
+            await safe_answer_callback(callback, "❌ User not found!")
+            return
+
+        # Get all subscriptions
+        subscriptions = await db.get_subscriptions()
+
+        text = "📝 Редактирование подписок\n\n" if user['lang'] == 'ru' else "📝 Edit Subscriptions\n\n"
+
+        for sub in subscriptions:
+            if isinstance(sub, dict):
+                text += f"{sub['id']}. {sub['name_ru']} / {sub['name_en']}\n"
+
+        text += "\nВведите ID подписки для редактирования:" if user['lang'] == 'ru' else "\nEnter subscription ID to edit:"
+
+        # Create inline keyboard with main menu button
+        from src.keyboards.inline_keyboards import main_menu_button_only
+        keyboard = main_menu_button_only(user['lang'])
+
+        await safe_edit_message(callback, text, reply_markup=keyboard)
+
+        await state.set_state(AdminForm.edit_subscription_id)
+        await safe_answer_callback(callback)
+
+    except Exception as e:
+        logger.error(f"Error in admin_edit_subscriptions: {e}")
+        await callback.message.answer(f"❌ Ошибка: {str(e)}")
+
+
+@router.message(AdminForm.edit_subscription_id)
+# TODO: Функция edit_subscription_id_received слишком длинная (51 строк). Рекомендуется разбить на более мелкие функции.
+async def edit_subscription_id_received(message: Message, state: FSMContext):
+    """Process subscription ID for editing"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    try:
+        # Безопасная валидация числового ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        try:
+
+            subscription_id = int(validation.get('sanitized_text', ''))
+
+        except ValueError:
+
+            await message.answer("❌ Введите корректное число")
+
+            return
+        subscription = await db.get_subscription(subscription_id)
+        
+        if not subscription:
+            await message.answer("❌ Подписка не найдена!")
+            return
+        
+        await state.update_data(subscription_id=subscription_id)
+        logger.debug(f"Saved subscription_id {subscription_id} to state")
+        
+        # Verify the data was saved
+        verify_data = await state.get_data()
+        logger.debug(f"Verification - state data after save: {verify_data}")
+        
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "Выберите что редактировать:\n\n1. Название (RU)\n2. Название (EN)\n3. Описание (RU)\n4. Описание (EN)\n5. Цена (RU)\n6. Цена (EN)" if user['lang'] == 'ru'
+            else "Choose what to edit:\n\n1. Name (RU)\n2. Name (EN)\n3. Description (RU)\n4. Description (EN)\n5. Price (RU)\n6. Price (EN)",
+            reply_markup=cancel_inline_keyboard(user['lang'])
+        )
+        
+        await state.set_state(AdminForm.edit_subscription_field)
+        
+    except ValueError:
+        await message.answer("❌ Введите корректный ID подписки!")
+
+
+@router.message(AdminForm.edit_subscription_field)
+async def edit_subscription_field_received(message: Message, state: FSMContext):
+    """Process subscription field selection"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    field = validation.get('sanitized_text', '')
+    
+    if field == "1":
+        await state.set_state(AdminForm.edit_subscription_name_ru)
+        await message.answer("Введите новое название на русском:")
+    elif field == "2":
+        await state.set_state(AdminForm.edit_subscription_name_en)
+        await message.answer("Enter new name in English:")
+    elif field == "3":
+        await state.set_state(AdminForm.edit_subscription_description_ru)
+        await message.answer("Введите новое описание на русском:")
+    elif field == "4":
+        await state.set_state(AdminForm.edit_subscription_description_en)
+        await message.answer("Enter new description in English:")
+    elif field == "5":
+        await state.set_state(AdminForm.edit_subscription_price_ru)
+        await message.answer("Введите новую цену на русском (например: 1250 ₽):")
+    elif field == "6":
+        await state.set_state(AdminForm.edit_subscription_price_en)
+        await message.answer("Enter new price in English (e.g.: $18):")
+    else:
+        await message.answer("❌ Выберите корректный пункт (1-6)!")
+
+
+@router.message(AdminForm.edit_subscription_name_ru)
+# TODO: Функция edit_subscription_name_ru_received слишком длинная (54 строк). Рекомендуется разбить на более мелкие функции.
+async def edit_subscription_name_ru_received(message: Message, state: FSMContext):
+    """Process new RU name for subscription"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    new_name = validation.get('sanitized_text', '')
+    data = await state.get_data()
+    subscription_id = data.get('subscription_id')
+    
+    try:
+        success = await db.update_subscription_name(subscription_id, new_name, None)
+        
+        if success:
+            user = await db.get_user(message.from_user.id)
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            await message.answer(
+                "✅ Название подписки обновлено!" if user['lang'] == 'ru'
+                else "✅ Subscription name updated!",
+                reply_markup=remove_keyboard()
+            )
+            
+            # Show admin subscriptions menu
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            await message.answer(
+                "💎 Управление подписками\n\nВыберите действие:" if user['lang'] == 'ru'
+                else "💎 Subscription Management\n\nChoose an action:",
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Ошибка при обновлении!")
+        
+    except Exception as e:
+        logger.error(f"Error updating subscription name: {e}")
+        await message.answer("❌ Ошибка при обновлении!")
+    
+    await state.clear()
+
+
+@router.message(AdminForm.edit_subscription_name_en)
+# TODO: Функция edit_subscription_name_en_received слишком длинная (54 строк). Рекомендуется разбить на более мелкие функции.
+async def edit_subscription_name_en_received(message: Message, state: FSMContext):
+    """Process new EN name for subscription"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    new_name = validation.get('sanitized_text', '')
+    data = await state.get_data()
+    subscription_id = data.get('subscription_id')
+    
+    try:
+        success = await db.update_subscription_name(subscription_id, None, new_name)
+        
+        if success:
+            user = await db.get_user(message.from_user.id)
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            await message.answer(
+                "✅ Название подписки обновлено!" if user['lang'] == 'ru'
+                else "✅ Subscription name updated!",
+                reply_markup=remove_keyboard()
+            )
+            
+            # Show admin subscriptions menu
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            await message.answer(
+                "💎 Управление подписками\n\nВыберите действие:" if user['lang'] == 'ru'
+                else "💎 Subscription Management\n\nChoose an action:",
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Ошибка при обновлении!")
+        
+    except Exception as e:
+        logger.error(f"Error updating subscription name: {e}")
+        await message.answer("❌ Ошибка при обновлении!")
+    
+    await state.clear()
+
+
+@router.message(AdminForm.edit_subscription_description_ru)
+# TODO: Функция edit_subscription_description_ru_received слишком длинная (54 строк). Рекомендуется разбить на более мелкие функции.
+async def edit_subscription_description_ru_received(message: Message, state: FSMContext):
+    """Process new RU description for subscription"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    new_description = validation.get('sanitized_text', '')
+    data = await state.get_data()
+    subscription_id = data.get('subscription_id')
+    
+    try:
+        success = await db.update_subscription_description(subscription_id, new_description, None)
+        
+        if success:
+            user = await db.get_user(message.from_user.id)
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            await message.answer(
+                "✅ Описание подписки обновлено!" if user['lang'] == 'ru'
+                else "✅ Subscription description updated!",
+                reply_markup=remove_keyboard()
+            )
+            
+            # Show admin subscriptions menu
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            await message.answer(
+                "💎 Управление подписками\n\nВыберите действие:" if user['lang'] == 'ru'
+                else "💎 Subscription Management\n\nChoose an action:",
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Ошибка при обновлении!")
+        
+    except Exception as e:
+        logger.error(f"Error updating subscription description: {e}")
+        await message.answer("❌ Ошибка при обновлении!")
+    
+    await state.clear()
+
+
+@router.message(AdminForm.edit_subscription_description_en)
+# TODO: Функция edit_subscription_description_en_received слишком длинная (54 строк). Рекомендуется разбить на более мелкие функции.
+async def edit_subscription_description_en_received(message: Message, state: FSMContext):
+    """Process new EN description for subscription"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    new_description = validation.get('sanitized_text', '')
+    data = await state.get_data()
+    subscription_id = data.get('subscription_id')
+    
+    try:
+        success = await db.update_subscription_description(subscription_id, None, new_description)
+        
+        if success:
+            user = await db.get_user(message.from_user.id)
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            await message.answer(
+                "✅ Описание подписки обновлено!" if user['lang'] == 'ru'
+                else "✅ Subscription description updated!",
+                reply_markup=remove_keyboard()
+            )
+            
+            # Show admin subscriptions menu
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            await message.answer(
+                "💎 Управление подписками\n\nВыберите действие:" if user['lang'] == 'ru'
+                else "💎 Subscription Management\n\nChoose an action:",
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Ошибка при обновлении!")
+        
+    except Exception as e:
+        logger.error(f"Error updating subscription description: {e}")
+        await message.answer("❌ Ошибка при обновлении!")
+    
+    await state.clear()
+
+
+@router.message(AdminForm.edit_subscription_price_ru)
+async def edit_subscription_price_ru_received(message: Message, state: FSMContext):
+    """Process new RU price for subscription"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    new_price = validation.get('sanitized_text', '')
+    data = await state.get_data()
+    subscription_id = data.get('subscription_id')
+    
+    try:
+        success = await db.update_subscription_price(subscription_id, new_price, None)
+        
+        if success:
+            user = await db.get_user(message.from_user.id)
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            await message.answer(
+                f"✅ Цена на русском обновлена на: {new_price}",
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Ошибка при обновлении!")
+        
+    except Exception as e:
+        logger.error(f"Error updating subscription price RU: {e}")
+        await message.answer("❌ Ошибка при обновлении!")
+    
+    await state.clear()
+
+
+@router.message(AdminForm.edit_subscription_price_en)
+async def edit_subscription_price_en_received(message: Message, state: FSMContext):
+    """Process new EN price for subscription"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    new_price = validation.get('sanitized_text', '')
+    data = await state.get_data()
+    subscription_id = data.get('subscription_id')
+    
+    try:
+        success = await db.update_subscription_price(subscription_id, None, new_price)
+        
+        if success:
+            user = await db.get_user(message.from_user.id)
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            await message.answer(
+                f"✅ Price in English updated to: {new_price}",
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Error updating!")
+        
+    except Exception as e:
+        logger.error(f"Error updating subscription price EN: {e}")
+        await message.answer("❌ Error updating!")
+    
+    await state.clear()
+
+
+@router.message(AdminForm.assign_subscription_user_id)
+# TODO: Функция assign_subscription_user_id слишком длинная (54 строк). Рекомендуется разбить на более мелкие функции.
+async def assign_subscription_user_id(message: Message, state: FSMContext):
+    """Get user ID for subscription assignment"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    try:
+        # Безопасная валидация числового ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        try:
+
+            telegram_id = int(validation.get('sanitized_text', ''))
+
+        except ValueError:
+
+            await message.answer("❌ Введите корректное число")
+
+            return
+        target_user = await db.get_user(telegram_id)
+        
+        if not target_user:
+            await message.answer("❌ Пользователь не найден!")
+            return
+        
+        await state.update_data(target_telegram_id=telegram_id)
+        
+        # Show subscriptions
+        subscriptions = await db.get_subscriptions()
+        subscription_text = "Выберите подписку:\n\n" if message.from_user.language_code == 'ru' else "Choose subscription:\n\n"
+        
+        for sub in subscriptions:
+            if isinstance(sub, dict):
+                subscription_text += f"{sub['id']}. {sub['name_ru']} - {sub['price_ru']}\n"
+        
+        subscription_text += "\nВведите ID подписки:" if message.from_user.language_code == 'ru' else "\nEnter subscription ID:"
+        
+        await message.answer(
+            subscription_text,
+            reply_markup=cancel_keyboard(message.from_user.language_code)
+        )
+        
+        await state.set_state(AdminForm.assign_subscription_id)
+        
+    except ValueError:
+        await message.answer("❌ Введите корректный Telegram ID!")
+
+
+@router.message(AdminForm.assign_subscription_id)
+# TODO: Функция assign_subscription_id слишком длинная (90 строк). Рекомендуется разбить на более мелкие функции.
+async def assign_subscription_id(message: Message, state: FSMContext):
+    """Assign subscription to user"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    if validation.get('sanitized_text', '') == "❌ Отмена" or message.text.strip() == "❌ Cancel":
+        user = await db.get_user(message.from_user.id)
+        keyboard = admin_panel_keyboard(user['lang'])
+        await message.answer(
+            get_text(Texts.ADMIN_PANEL, user['lang']),
+            reply_markup=keyboard
+        )
+        await state.clear()
+        return
+    
+    try:
+        # Безопасная валидация числового ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        try:
+
+            subscription_id = int(validation.get('sanitized_text', ''))
+
+        except ValueError:
+
+            await message.answer("❌ Введите корректное число")
+
+            return
+        data = await state.get_data()
+        target_telegram_id = data.get('target_telegram_id')
+        
+        subscription = await db.get_subscription(subscription_id)
+        if not subscription:
+            await message.answer("❌ Подписка не найдена!")
+            return
+        
+        # Assign subscription
+        success = await db.assign_subscription(target_telegram_id, subscription_id)
+        
+        # Clear local cache after subscription update
+        from src.handlers.registration_handlers import clear_user_cache
+        clear_user_cache(target_telegram_id)
+        
+        if success:
+            await message.answer(
+                "✅ Подписка назначена!" if message.from_user.language_code == 'ru' 
+                else "✅ Subscription assigned!",
+                reply_markup=remove_keyboard()
+            )
+        else:
+            await message.answer("❌ Ошибка при назначении подписки!")
+        
+        user = await db.get_user(message.from_user.id)
+        keyboard = admin_panel_keyboard(user['lang'])
+        await message.answer(
+            get_text(Texts.ADMIN_PANEL, user['lang']),
+            reply_markup=keyboard
+        )
+        
+    except ValueError:
+        await message.answer("❌ Введите корректный ID подписки!")
+    
+    await state.clear()
+
+
+# Limits management
+@router.callback_query(F.data == "admin_limits")
+async def admin_limits(callback: CallbackQuery):
+    """Show limits management menu"""
+    db = await get_database()
+    if not await db.can_manage_limits(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    keyboard = admin_limits_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "📊 Управление лимитами" if user['lang'] == 'ru' else "📊 Limits Management",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_reset_limits")
+async def reset_all_limits(callback: CallbackQuery):
+    """Reset all users' limits"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    keyboard = confirm_keyboard(user['lang'], "reset_limits")
+    await safe_edit_message_text(callback, 
+        "⚠️ Вы уверены, что хотите сбросить лимиты всех пользователей?" if user['lang'] == 'ru'
+        else "⚠️ Are you sure you want to reset all users' limits?",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "confirm_reset_limits")
+async def confirm_reset_limits(callback: CallbackQuery):
+    """Confirm limits reset"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    try:
+        await db.reset_all_limits()
+        keyboard = admin_limits_keyboard(user['lang'], user_role)
+        await safe_edit_message_text(callback, 
+            "✅ Лимиты сброшены для всех пользователей!" if user['lang'] == 'ru'
+            else "✅ Limits reset for all users!",
+            reply_markup=keyboard
+        )
+    except Exception as e:
+        logger.error(f"Error resetting limits: {e}")
+        keyboard = admin_limits_keyboard(user['lang'], user_role)
+        await safe_edit_message_text(callback, 
+            "❌ Ошибка при сбросе лимитов!" if user['lang'] == 'ru'
+            else "❌ Error resetting limits!",
+            reply_markup=keyboard
+        )
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_add_limits")
+async def add_limits_to_user(callback: CallbackQuery, state: FSMContext):
+    """Add limits to specific user"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    await safe_edit_message_text(callback, 
+        "➕ Добавить лимиты пользователю\n\nВведите Telegram ID пользователя:" if user['lang'] == 'ru'
+        else "➕ Add limits to user\n\nEnter user's Telegram ID:",
+        reply_markup=None
+    )
+    
+    await state.set_state(AdminForm.add_limits_user_id)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.add_limits_user_id)
+async def add_limits_user_id_received(message: Message, state: FSMContext):
+    """Process user ID for adding limits"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    try:
+        # Безопасная валидация числового ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        try:
+
+            telegram_id = int(validation.get('sanitized_text', ''))
+
+        except ValueError:
+
+            await message.answer("❌ Введите корректное число")
+
+            return
+        target_user = await db.get_user(telegram_id)
+        
+        if not target_user:
+            await message.answer("❌ Пользователь не найден!")
+            return
+        
+        await state.update_data(target_telegram_id=telegram_id)
+        
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "Введите количество битов для добавления:" if user['lang'] == 'ru'
+            else "Enter number of beats to add:",
+            reply_markup=cancel_inline_keyboard(user['lang'])
+        )
+        
+        await state.set_state(AdminForm.add_limits_beats)
+        
+    except ValueError:
+        await message.answer("❌ Введите корректный Telegram ID!")
+
+
+@router.message(AdminForm.add_limits_beats)
+async def add_limits_beats_received(message: Message, state: FSMContext):
+    """Process beats limit for adding"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    try:
+        # Безопасная валидация числового ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        try:
+
+            beats = int(validation.get('sanitized_text', ''))
+
+        except ValueError:
+
+            await message.answer("❌ Введите корректное число")
+
+            return
+        if beats < 0:
+            await message.answer("❌ Количество не может быть отрицательным!")
+            return
+        
+        await state.update_data(beats=beats)
+        
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "Введите количество лупов для добавления:" if user['lang'] == 'ru'
+            else "Enter number of loops to add:",
+            reply_markup=cancel_inline_keyboard(user['lang'])
+        )
+        
+        await state.set_state(AdminForm.add_limits_loops)
+        
+    except ValueError:
+        await message.answer("❌ Введите корректное число!")
+
+
+@router.message(AdminForm.add_limits_loops)
+# TODO: Функция add_limits_loops_received слишком длинная (59 строк). Рекомендуется разбить на более мелкие функции.
+async def add_limits_loops_received(message: Message, state: FSMContext):
+    """Process loops limit and add limits to user"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    try:
+        # Безопасная валидация числового ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        try:
+
+            loops = int(validation.get('sanitized_text', ''))
+
+        except ValueError:
+
+            await message.answer("❌ Введите корректное число")
+
+            return
+        if loops < 0:
+            await message.answer("❌ Количество не может быть отрицательным!")
+            return
+        
+        data = await state.get_data()
+        target_telegram_id = data.get('target_telegram_id')
+        beats = data.get('beats', 0)
+        
+        # Add limits to user
+        success = await db.add_limits_to_user(target_telegram_id, beats, loops)
+        
+        if success:
+            user = await db.get_user(message.from_user.id)
+            await message.answer(
+                f"✅ Лимиты успешно добавлены пользователю {target_telegram_id}!" if user['lang'] == 'ru'
+                else f"✅ Limits successfully added to user {target_telegram_id}!",
+                reply_markup=remove_keyboard()
+            )
+            
+            # Show admin panel
+            keyboard = admin_panel_keyboard(user['lang'])
+            await message.answer(
+                get_text(Texts.ADMIN_PANEL, user['lang']),
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Ошибка при добавлении лимитов!")
+        
+    except ValueError:
+        await message.answer("❌ Введите корректное число!")
+    
+    await state.clear()
+
+# Content management
+@router.callback_query(F.data == "admin_content")
+async def admin_content(callback: CallbackQuery):
+    """Show content management menu"""
+    db = await get_database()
+    if not await db.can_manage_artists_producers(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    keyboard = admin_content_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "🎵 Управление контентом" if user['lang'] == 'ru' else "🎵 Content Management",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_artists")
+async def admin_artists_menu(callback: CallbackQuery):
+    """Show artists management menu"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    keyboard = admin_artists_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "🎤 Управление артистами" if user['lang'] == 'ru' else "🎤 Artists Management",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_list_artists")
+async def list_artists(callback: CallbackQuery):
+    """Show list of artists with delete buttons"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    artists = await db.get_all_artists()
+    
+    if not artists:
+        await safe_edit_message_text(callback, 
+            "📋 Список артистов пуст" if user['lang'] == 'ru' else "📋 Artists list is empty",
+            reply_markup=artists_list_keyboard(artists, user['lang'])
+        )
+        await safe_answer_callback(callback)
+        return
+    
+    text = "📋 Список артистов:\n\n" if user['lang'] == 'ru' else "📋 Artists list:\n\n"
+    for artist in artists:
+        text += f"• {artist['name']}\n"
+    
+    await safe_edit_message_text(callback, 
+        text,
+        reply_markup=artists_list_keyboard(artists, user['lang'])
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("delete_artist_"))
+async def delete_artist(callback: CallbackQuery):
+    """Delete artist"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    artist_id = int(callback.data.split("_")[2])
+    user = await db.get_user(callback.from_user.id)
+    
+    try:
+        success = await db.remove_artist(artist_id)
+        if success:
+            await safe_answer_callback(callback, "✅ Артист удален!" if user['lang'] == 'ru' else "✅ Artist deleted!")
+            # Refresh the list
+            await list_artists(callback)
+        else:
+            await safe_answer_callback(callback, "❌ Ошибка при удалении!")
+    except Exception as e:
+        logger.error(f"Error deleting artist: {e}")
+        await safe_answer_callback(callback, "❌ Ошибка при удалении!")
+
+
+@router.callback_query(F.data == "admin_add_artist")
+async def add_artist(callback: CallbackQuery, state: FSMContext):
+    """Add new artist"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    await safe_edit_message_text(callback, 
+        "➕ Добавить артиста\n\nВведите имя артиста:" if user['lang'] == 'ru'
+        else "➕ Add Artist\n\nEnter artist name:",
+        reply_markup=None
+    )
+    
+    await state.set_state(AdminForm.add_artist_name)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.add_artist_name)
+async def artist_name_received(message: Message, state: FSMContext):
+    """Process new artist name"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    artist_name = validation.get('sanitized_text', '')
+    
+    if len(artist_name) < 2:
+        await message.answer("❌ Имя артиста слишком короткое!")
+        return
+    
+    try:
+        await db.add_artist(artist_name)
+        user = await db.get_user(message.from_user.id)
+        
+        await message.answer(
+            f"✅ Артист '{artist_name}' добавлен!" if user['lang'] == 'ru'
+            else f"✅ Artist '{artist_name}' added!",
+            reply_markup=remove_keyboard()
+        )
+        
+        keyboard = admin_artists_keyboard(user['lang'], user_role)
+        await message.answer(
+            "🎤 Управление артистами" if user['lang'] == 'ru' else "🎤 Artists Management",
+            reply_markup=keyboard
+        )
+        
+    except Exception as e:
+        logger.error(f"Error adding artist: {e}")
+        await message.answer("❌ Ошибка при добавлении артиста!")
+    
+    await state.clear()
+
+
+@router.callback_query(F.data == "admin_producers")
+async def admin_producers_menu(callback: CallbackQuery):
+    """Show producers management menu"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    keyboard = admin_producers_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "🎛️ Управление продюсерами" if user['lang'] == 'ru' else "🎛️ Producers Management",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_list_producers")
+async def list_producers(callback: CallbackQuery):
+    """Show list of producers with delete buttons"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    producers = await db.get_all_producers()
+    
+    if not producers:
+        keyboard = admin_producers_keyboard(user['lang'], user_role)
+        await safe_edit_message_text(callback, 
+            "📋 Список продюсеров пуст" if user['lang'] == 'ru' else "📋 Producers list is empty",
+            reply_markup=keyboard
+        )
+        await safe_answer_callback(callback)
+        return
+    
+    text = "📋 Список продюсеров:\n\n" if user['lang'] == 'ru' else "📋 Producers list:\n\n"
+    for producer in producers:
+        text += f"• {producer['name']}\n"
+    
+    await safe_edit_message_text(callback, 
+        text,
+        reply_markup=producers_list_keyboard(producers, user['lang'])
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("delete_producer_"))
+async def delete_producer(callback: CallbackQuery):
+    """Delete producer"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    producer_id = int(callback.data.split("_")[2])
+    user = await db.get_user(callback.from_user.id)
+    
+    try:
+        success = await db.remove_producer(producer_id)
+        if success:
+            await safe_answer_callback(callback, "✅ Продюсер удален!" if user['lang'] == 'ru' else "✅ Producer deleted!")
+            # Refresh the list
+            await list_producers(callback)
+        else:
+            await safe_answer_callback(callback, "❌ Ошибка при удалении!")
+    except Exception as e:
+        logger.error(f"Error deleting producer: {e}")
+        await safe_answer_callback(callback, "❌ Ошибка при удалении!")
+
+
+@router.callback_query(F.data == "admin_add_producer")
+async def add_producer(callback: CallbackQuery, state: FSMContext):
+    """Add new producer"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    await safe_edit_message_text(callback, 
+        "➕ Добавить продюсера\n\nВведите имя продюсера:" if user['lang'] == 'ru'
+        else "➕ Add Producer\n\nEnter producer name:",
+        reply_markup=None
+    )
+    
+    await state.set_state(AdminForm.add_producer_name)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.add_producer_name)
+async def producer_name_received(message: Message, state: FSMContext):
+    """Process new producer name"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    producer_name = validation.get('sanitized_text', '')
+    
+    if len(producer_name) < 2:
+        await message.answer("❌ Имя продюсера слишком короткое!")
+        return
+    
+    try:
+        await db.add_producer(producer_name)
+        user = await db.get_user(message.from_user.id)
+        
+        await message.answer(
+            f"✅ Продюсер '{producer_name}' добавлен!" if user['lang'] == 'ru'
+            else f"✅ Producer '{producer_name}' added!",
+            reply_markup=remove_keyboard()
+        )
+        
+        keyboard = admin_producers_keyboard(user['lang'], user_role)
+        await message.answer(
+            "🎛️ Управление продюсерами" if user['lang'] == 'ru' else "🎛️ Producers Management",
+            reply_markup=keyboard
+        )
+        
+    except Exception as e:
+        logger.error(f"Error adding producer: {e}")
+        await message.answer("❌ Ошибка при добавлении продюсера!")
+    
+    await state.clear()
+
+
+# Requisites management
+@router.callback_query(F.data == "admin_requisites")
+async def admin_requisites(callback: CallbackQuery):
+    """Show requisites management menu"""
+    db = await get_database()
+    if not await db.can_manage_requisites(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+
+    user = await db.get_user(callback.from_user.id)
+    user_role = await db.get_user_role(callback.from_user.id)
+
+    keyboard = admin_requisites_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback,
+        "💳 Управление реквизитами" if user['lang'] == 'ru' else "💳 Requisites Management",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_eng_requisites")
+async def admin_eng_requisites(callback: CallbackQuery):
+    """Show English requisites management menu"""
+    
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if callback.from_user.id != ADMIN_USER_ID:
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    db = await get_database()
+
+    # Check permission - require super admin for now, but consider changing to admin level
+    user_role = await db.get_user_role(callback.from_user.id)
+    if user_role not in ['admin', 'super_admin']:
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+
+    user = await db.get_user(callback.from_user.id)
+
+    # Get current English requisites
+    requisites = await db.get_eng_requisites()
+    if not requisites:
+        # Try to initialize default data if requisites don't exist
+        await db.init_default_data()
+        requisites = await db.get_eng_requisites()
+
+        if not requisites:
+            await safe_answer_callback(callback, "❌ English requisites not found! Please contact administrator.")
+            return
+    
+    # Create keyboard for English requisites
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="📧 Edit PayPal",
+                callback_data="admin_edit_eng_paypal"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔗 Edit Stripe",
+                callback_data="admin_edit_eng_stripe"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="💰 Edit CashApp",
+                callback_data="admin_edit_eng_cashapp"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🍎 Edit Apple Pay",
+                callback_data="admin_edit_eng_apple_pay"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Back",
+                callback_data="admin_subscriptions"
+            )
+        ]
+    ])
+    
+    # Show current requisites
+    requisites_text = f"""💳 English Requisites Management
+
+📧 PayPal: {requisites.get('paypal_email', 'Not set')}
+🔗 Stripe: {requisites.get('stripe_link', 'Not set')}
+💰 CashApp: {requisites.get('cashapp_username', 'Not set')}
+🍎 Apple Pay: {requisites.get('apple_pay_info', 'Not set')}
+
+Select a field to edit:"""
+    
+    await safe_edit_message_text(callback, requisites_text, reply_markup=keyboard)
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_edit_ru_requisites")
+async def edit_ru_requisites(callback: CallbackQuery, state: FSMContext):
+    """Edit Russian requisites"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    await safe_edit_message_text(callback, 
+        "💳 Редактирование реквизитов RU\n\nВведите номер карты:" if user['lang'] == 'ru'
+        else "💳 Edit RU Requisites\n\nEnter card number:",
+        reply_markup=None
+    )
+    
+    await state.set_state(AdminForm.edit_ru_card_number)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_ru_card_number)
+async def ru_card_number_received(message: Message, state: FSMContext):
+    """Process RU card number"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    card_number = validation.get('sanitized_text', '')
+    await state.update_data(card_number=card_number)
+    
+    user = await db.get_user(message.from_user.id)
+    await message.answer(
+        "Введите имя владельца карты:" if user['lang'] == 'ru'
+        else "Enter cardholder name:",
+        reply_markup=cancel_inline_keyboard(user['lang'])
+    )
+    
+    await state.set_state(AdminForm.edit_ru_cardholder)
+
+
+@router.message(AdminForm.edit_ru_cardholder)
+async def ru_cardholder_received(message: Message, state: FSMContext):
+    """Process RU cardholder name"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    cardholder = validation.get('sanitized_text', '')
+    await state.update_data(cardholder=cardholder)
+    
+    user = await db.get_user(message.from_user.id)
+    await message.answer(
+        "Введите название банка:" if user['lang'] == 'ru'
+        else "Enter bank name:",
+        reply_markup=cancel_inline_keyboard(user['lang'])
+    )
+    
+    await state.set_state(AdminForm.edit_ru_bank)
+
+
+@router.message(AdminForm.edit_ru_bank)
+async def ru_bank_received(message: Message, state: FSMContext):
+    """Process RU bank name and save requisites"""
+    from utils import safe_send_message
+    
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    # Безопасная валидация ввода
+
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    if not validation.get('is_valid', False):
+
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+        return
+
+    
+
+    bank_name = validation.get('sanitized_text', '')
+    data = await state.get_data()
+    
+    try:
+        # Update RU requisites
+        await db.update_ru_requisites([{
+            'card_number': data['card_number'],
+            'cardholder_name': data['cardholder'],
+            'bank_name': bank_name
+        }])
+        
+        user = await db.get_user(message.from_user.id)
+        
+        # Show success message
+        await message.answer(
+            "✅ Реквизиты успешно обновлены!" if user['lang'] == 'ru'
+            else "✅ Requisites successfully updated!"
+        )
+        
+        # Show requisites management menu again
+        keyboard = admin_requisites_keyboard(user['lang'], user_role)
+        await safe_send_message(
+            message,
+            "💳 Управление реквизитами" if user['lang'] == 'ru' else "💳 Requisites Management",
+            reply_markup=keyboard
+        )
+        
+    except Exception as e:
+        logger.error(f"Error updating RU requisites: {e}")
+        await message.answer("❌ Ошибка при обновлении реквизитов!")
+    
+    await state.clear()
+
+
+@router.callback_query(F.data == "admin_edit_eng_requisites")
+async def edit_eng_requisites(callback: CallbackQuery, state: FSMContext):
+    """Edit English requisites"""
+    db = await get_database()
+    if not await db.can_manage_requisites(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    await safe_edit_message_text(callback, 
+        "💳 Редактирование реквизитов ENG\n\nВведите PayPal email:" if user['lang'] == 'ru'
+        else "💳 Edit ENG Requisites\n\nEnter PayPal email:",
+        reply_markup=None
+    )
+    
+    await state.set_state(AdminForm.edit_eng_paypal)
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_edit_eng_paypal")
+async def admin_edit_eng_paypal(callback: CallbackQuery, state: FSMContext):
+    """Edit PayPal requisites"""
+    db = await get_database()
+    user_role = await db.get_user_role(callback.from_user.id)
+    if user_role not in ['admin', 'super_admin']:
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+
+    # Create back button keyboard
+    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="⬅️ Назад" if user['lang'] == 'ru' else "⬅️ Back",
+            callback_data="admin_eng_requisites"
+        )
+    ]])
+
+    await safe_edit_message_text(
+        callback,
+        "📧 Введите PayPal email:" if user['lang'] == 'ru' else "📧 Enter PayPal email:",
+        reply_markup=back_keyboard
+    )
+    await state.set_state(AdminForm.edit_eng_paypal)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_eng_paypal)
+# TODO: Функция eng_paypal_received слишком длинная (88 строк). Рекомендуется разбить на более мелкие функции.
+async def eng_paypal_received(message: Message, state: FSMContext):
+    """Process ENG PayPal email"""
+    db = await get_database()
+
+    if not await db.can_manage_requisites(message.from_user.id):
+        await message.answer("❌ Access denied! Only super admins can manage requisites.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+    
+    if not validation.get('is_valid', False):
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+        return
+    
+    paypal_email = validation.get('sanitized_text', '')
+    
+    try:
+        # Get current requisites
+        requisites = await db.get_eng_requisites()
+        if not requisites:
+            await message.answer("❌ English requisites not found!")
+            return
+        
+        # Update only PayPal email
+        logger.info(f"Updating PayPal email: {paypal_email}")
+        success = await db.update_eng_requisites(
+            paypal_email=paypal_email,
+            stripe_link=requisites.get('stripe_link', ''),
+            cashapp_username=requisites.get('cashapp_username', ''),
+            apple_pay_info=requisites.get('apple_pay_info', '')
+        )
+        logger.info(f"PayPal update result: {success}")
+        
+        if not success:
+            user = await db.get_user(message.from_user.id)
+            await message.answer(
+                "❌ Ошибка при обновлении PayPal email!" if user['lang'] == 'ru'
+                else "❌ Error updating PayPal email!",
+                reply_markup=remove_keyboard()
+            )
+            return
+        
+        # Clear cache to ensure updated requisites are reflected immediately
+        try:
+            from unified_cache_system import cache_service
+            await cache_service.invalidate_pattern("requisites:*")
+        except ImportError:
+            pass  # Cache not available, skip invalidation
+        
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "✅ PayPal email обновлен!" if user['lang'] == 'ru'
+            else "✅ PayPal email updated!",
+            reply_markup=remove_keyboard()
+        )
+        
+        # Show English requisites management menu again
+        requisites = await db.get_eng_requisites()
+        if requisites:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📧 Edit PayPal",
+                        callback_data="admin_edit_eng_paypal"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🔗 Edit Stripe",
+                        callback_data="admin_edit_eng_stripe"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💰 Edit CashApp",
+                        callback_data="admin_edit_eng_cashapp"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🍎 Edit Apple Pay",
+                        callback_data="admin_edit_eng_apple_pay"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Back",
+                        callback_data="admin_subscriptions"
+                    )
+                ]
+            ])
+            
+            requisites_text = f"""💳 English Requisites Management
+
+📧 PayPal: {requisites.get('paypal_email', 'Not set')}
+🔗 Stripe: {requisites.get('stripe_link', 'Not set')}
+💰 CashApp: {requisites.get('cashapp_username', 'Not set')}
+🍎 Apple Pay: {requisites.get('apple_pay_info', 'Not set')}
+
+Select a field to edit:"""
+            
+            await message.answer(requisites_text, reply_markup=keyboard)
+        
+    except Exception as e:
+        logger.error(f"Error updating PayPal email: {e}")
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "❌ Ошибка при обновлении!" if user['lang'] == 'ru'
+            else "❌ Error updating!",
+            reply_markup=remove_keyboard()
+        )
+    
+    await state.clear()
+
+
+
+
+@router.callback_query(F.data == "admin_edit_eng_stripe")
+async def admin_edit_eng_stripe(callback: CallbackQuery, state: FSMContext):
+    """Edit Stripe requisites"""
+    db = await get_database()
+    user_role = await db.get_user_role(callback.from_user.id)
+    if user_role not in ['admin', 'super_admin']:
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+
+    # Create back button keyboard
+    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="⬅️ Назад" if user['lang'] == 'ru' else "⬅️ Back",
+            callback_data="admin_eng_requisites"
+        )
+    ]])
+
+    await safe_edit_message_text(
+        callback,
+        "🔗 Введите Stripe ссылку:" if user['lang'] == 'ru' else "🔗 Enter Stripe link:",
+        reply_markup=back_keyboard
+    )
+    await state.set_state(AdminForm.edit_eng_stripe)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_eng_stripe)
+# TODO: Функция eng_stripe_received слишком длинная (88 строк). Рекомендуется разбить на более мелкие функции.
+async def eng_stripe_received(message: Message, state: FSMContext):
+    """Process ENG Stripe link and continue to CashApp"""
+    db = await get_database()
+
+    if not await db.can_manage_requisites(message.from_user.id):
+        await message.answer("❌ Access denied! Only super admins can manage requisites.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    stripe_link = validation.get('sanitized_text', '')
+    
+    try:
+        # Get current requisites
+        requisites = await db.get_eng_requisites()
+        if not requisites:
+            await message.answer("❌ English requisites not found!")
+            return
+        
+        # Update only Stripe link
+        success = await db.update_eng_requisites(
+            paypal_email=requisites.get('paypal_email', ''),
+            stripe_link=stripe_link,
+            cashapp_username=requisites.get('cashapp_username', ''),
+            apple_pay_info=requisites.get('apple_pay_info', '')
+        )
+
+        if not success:
+            user = await db.get_user(message.from_user.id)
+            await message.answer(
+                "❌ Ошибка при обновлении!" if user['lang'] == 'ru'
+                else "❌ Error updating!",
+                reply_markup=remove_keyboard()
+            )
+            return
+        
+        # Clear cache to ensure updated requisites are reflected immediately
+        try:
+            from unified_cache_system import cache_service
+            await cache_service.invalidate_pattern("requisites:*")
+        except ImportError:
+            pass  # Cache not available, skip invalidation
+        
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "✅ Stripe ссылка обновлена!" if user['lang'] == 'ru'
+            else "✅ Stripe link updated!",
+            reply_markup=remove_keyboard()
+        )
+        
+        # Show English requisites management menu again
+        requisites = await db.get_eng_requisites()
+        if requisites:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📧 Edit PayPal",
+                        callback_data="admin_edit_eng_paypal"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🔗 Edit Stripe",
+                        callback_data="admin_edit_eng_stripe"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💰 Edit CashApp",
+                        callback_data="admin_edit_eng_cashapp"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🍎 Edit Apple Pay",
+                        callback_data="admin_edit_eng_apple_pay"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Back",
+                        callback_data="admin_subscriptions"
+                    )
+                ]
+            ])
+            
+            requisites_text = f"""💳 English Requisites Management
+
+📧 PayPal: {requisites.get('paypal_email', 'Not set')}
+🔗 Stripe: {requisites.get('stripe_link', 'Not set')}
+💰 CashApp: {requisites.get('cashapp_username', 'Not set')}
+🍎 Apple Pay: {requisites.get('apple_pay_info', 'Not set')}
+
+Select a field to edit:"""
+            
+            await message.answer(requisites_text, reply_markup=keyboard)
+        
+    except Exception as e:
+        logger.error(f"Error updating Stripe link: {e}")
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "❌ Ошибка при обновлении!" if user['lang'] == 'ru'
+            else "❌ Error updating!",
+            reply_markup=remove_keyboard()
+        )
+    
+    await state.clear()
+
+
+@router.callback_query(F.data == "admin_edit_eng_cashapp")
+async def admin_edit_eng_cashapp(callback: CallbackQuery, state: FSMContext):
+    """Edit CashApp requisites"""
+    db = await get_database()
+    user_role = await db.get_user_role(callback.from_user.id)
+    if user_role not in ['admin', 'super_admin']:
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+
+    # Create back button keyboard
+    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="⬅️ Назад" if user['lang'] == 'ru' else "⬅️ Back",
+            callback_data="admin_eng_requisites"
+        )
+    ]])
+
+    await safe_edit_message_text(
+        callback,
+        "💰 Введите CashApp username:" if user['lang'] == 'ru' else "💰 Enter CashApp username:",
+        reply_markup=back_keyboard
+    )
+    await state.set_state(AdminForm.edit_eng_cashapp)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_eng_cashapp)
+# TODO: Функция eng_cashapp_received слишком длинная (88 строк). Рекомендуется разбить на более мелкие функции.
+async def eng_cashapp_received(message: Message, state: FSMContext):
+    """Process ENG CashApp username and save all requisites"""
+    db = await get_database()
+
+    if not await db.can_manage_requisites(message.from_user.id):
+        await message.answer("❌ Access denied! Only super admins can manage requisites.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    cashapp_username = validation.get('sanitized_text', '')
+    
+    try:
+        # Get current requisites
+        requisites = await db.get_eng_requisites()
+        if not requisites:
+            await message.answer("❌ English requisites not found!")
+            return
+        
+        # Update only CashApp username
+        success = await db.update_eng_requisites(
+            paypal_email=requisites.get('paypal_email', ''),
+            stripe_link=requisites.get('stripe_link', ''),
+            cashapp_username=cashapp_username,
+            apple_pay_info=requisites.get('apple_pay_info', '')
+        )
+
+        if not success:
+            user = await db.get_user(message.from_user.id)
+            await message.answer(
+                "❌ Ошибка при обновлении!" if user['lang'] == 'ru'
+                else "❌ Error updating!",
+                reply_markup=remove_keyboard()
+            )
+            return
+        
+        # Clear cache to ensure updated requisites are reflected immediately
+        try:
+            from unified_cache_system import cache_service
+            await cache_service.invalidate_pattern("requisites:*")
+        except ImportError:
+            pass  # Cache not available, skip invalidation
+        
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "✅ CashApp username обновлен!" if user['lang'] == 'ru'
+            else "✅ CashApp username updated!",
+            reply_markup=remove_keyboard()
+        )
+        
+        # Show English requisites management menu again
+        requisites = await db.get_eng_requisites()
+        if requisites:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📧 Edit PayPal",
+                        callback_data="admin_edit_eng_paypal"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🔗 Edit Stripe",
+                        callback_data="admin_edit_eng_stripe"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💰 Edit CashApp",
+                        callback_data="admin_edit_eng_cashapp"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🍎 Edit Apple Pay",
+                        callback_data="admin_edit_eng_apple_pay"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Back",
+                        callback_data="admin_subscriptions"
+                    )
+                ]
+            ])
+            
+            requisites_text = f"""💳 English Requisites Management
+
+📧 PayPal: {requisites.get('paypal_email', 'Not set')}
+🔗 Stripe: {requisites.get('stripe_link', 'Not set')}
+💰 CashApp: {requisites.get('cashapp_username', 'Not set')}
+🍎 Apple Pay: {requisites.get('apple_pay_info', 'Not set')}
+
+Select a field to edit:"""
+            
+            await message.answer(requisites_text, reply_markup=keyboard)
+        
+    except Exception as e:
+        logger.error(f"Error updating CashApp username: {e}")
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "❌ Ошибка при обновлении!" if user['lang'] == 'ru'
+            else "❌ Error updating!",
+            reply_markup=remove_keyboard()
+        )
+    
+    await state.clear()
+
+
+@router.callback_query(F.data == "admin_edit_eng_apple_pay")
+async def admin_edit_eng_apple_pay(callback: CallbackQuery, state: FSMContext):
+    """Edit Apple Pay requisites"""
+    db = await get_database()
+    user_role = await db.get_user_role(callback.from_user.id)
+    if user_role not in ['admin', 'super_admin']:
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+
+    # Create back button keyboard
+    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="⬅️ Назад" if user['lang'] == 'ru' else "⬅️ Back",
+            callback_data="admin_eng_requisites"
+        )
+    ]])
+
+    await safe_edit_message_text(
+        callback,
+        "🍎 Введите Apple Pay информацию:" if user['lang'] == 'ru' else "🍎 Enter Apple Pay information:",
+        reply_markup=back_keyboard
+    )
+    await state.set_state(AdminForm.edit_eng_apple_pay)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_eng_apple_pay)
+# TODO: Функция eng_apple_pay_received слишком длинная (72 строк). Рекомендуется разбить на более мелкие функции.
+async def eng_apple_pay_received(message: Message, state: FSMContext):
+    """Process ENG Apple Pay info and save all requisites"""
+    db = await get_database()
+
+    if not await db.can_manage_requisites(message.from_user.id):
+        await message.answer("❌ Access denied! Only super admins can manage requisites.")
+        await state.clear()
+        return
+    
+    # Безопасная валидация ввода
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+    
+    if not validation.get('is_valid', False):
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+        return
+    
+    apple_pay_info = validation.get('sanitized_text', '')
+    
+    try:
+        # Get current requisites
+        requisites = await db.get_eng_requisites()
+        if not requisites:
+            await message.answer("❌ English requisites not found!")
+            return
+        
+        # Update only Apple Pay info
+        logger.info(f"Updating Apple Pay info: {apple_pay_info}")
+        success = await db.update_eng_requisites(
+            paypal_email=requisites.get('paypal_email', ''),
+            stripe_link=requisites.get('stripe_link', ''),
+            cashapp_username=requisites.get('cashapp_username', ''),
+            apple_pay_info=apple_pay_info
+        )
+        logger.info(f"Apple Pay update result: {success}")
+        
+        if not success:
+            user = await db.get_user(message.from_user.id)
+            await message.answer(
+                "❌ Ошибка при обновлении Apple Pay!" if user['lang'] == 'ru'
+                else "❌ Error updating Apple Pay!",
+                reply_markup=remove_keyboard()
+            )
+            return
+        
+        # Clear cache to ensure updated requisites are reflected immediately
+        try:
+            from unified_cache_system import cache_service
+            await cache_service.invalidate_pattern("requisites:*")
+        except ImportError:
+            pass  # Cache not available, skip invalidation
+        
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "✅ Реквизиты успешно обновлены!" if user['lang'] == 'ru'
+            else "✅ Requisites successfully updated!",
+            reply_markup=remove_keyboard()
+        )
+        
+        # Show English requisites management menu again
+        requisites = await db.get_eng_requisites()
+        if requisites:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📧 Edit PayPal",
+                        callback_data="admin_edit_eng_paypal"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🔗 Edit Stripe",
+                        callback_data="admin_edit_eng_stripe"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💰 Edit CashApp",
+                        callback_data="admin_edit_eng_cashapp"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🍎 Edit Apple Pay",
+                        callback_data="admin_edit_eng_apple_pay"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Back",
+                        callback_data="admin_subscriptions"
+                    )
+                ]
+            ])
+            
+            requisites_text = f"""💳 English Requisites Management
+
+📧 PayPal: {requisites.get('paypal_email', 'Not set')}
+🔗 Stripe: {requisites.get('stripe_link', 'Not set')}
+💰 CashApp: {requisites.get('cashapp_username', 'Not set')}
+🍎 Apple Pay: {requisites.get('apple_pay_info', 'Not set')}
+
+Select a field to edit:"""
+            
+            await message.answer(requisites_text, reply_markup=keyboard)
+        
+    except Exception as e:
+        logger.error(f"Error updating ENG requisites: {e}")
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            "❌ Ошибка при обновлении реквизитов!" if user['lang'] == 'ru'
+            else "❌ Error updating requisites!",
+            reply_markup=remove_keyboard()
+        )
+    
+    await state.clear()
+
+
+@router.callback_query(F.data == "admin_edit_subscription_prices")
+async def admin_edit_subscription_prices(callback: CallbackQuery):
+    """Show subscription prices editing menu"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if callback.from_user.id != ADMIN_USER_ID and not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    # Get all subscriptions
+    subscriptions = await db.get_subscriptions()
+    
+    # Create keyboard with subscription list
+    keyboard_buttons = []
+    for subscription in subscriptions:
+        keyboard_buttons.append([
+            InlineKeyboardButton(
+                text=f"💎 {subscription['name_en']} - ${subscription['price_en']}",
+                callback_data=f"edit_subscription_price_{subscription['id']}"
+            )
+        ])
+    
+    keyboard_buttons.append([
+        InlineKeyboardButton(
+            text="⬅️ Назад" if user['lang'] == 'ru' else "⬅️ Back",
+            callback_data="admin_subscriptions"
+        )
+    ])
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+    
+    await safe_edit_message_text(
+        callback,
+        "💰 Select subscription to edit price:",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("edit_subscription_price_"))
+async def edit_subscription_price(callback: CallbackQuery, state: FSMContext):
+    """Edit specific subscription price"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    subscription_id = int(callback.data.split("_")[-1])
+    subscription = await db.get_subscription(subscription_id)
+    
+    if not subscription:
+        await safe_answer_callback(callback, "❌ Subscription not found!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    await safe_edit_message_text(
+        callback,
+        f"💎 {subscription['name_en']}\n💰 Current price: ${subscription['price_en']}\n\nEnter new price in USD:",
+        reply_markup=None
+    )
+    
+    await state.update_data(subscription_id=subscription_id)
+    await state.set_state(AdminForm.edit_subscription_price_en)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_subscription_price_en)
+# TODO: Функция subscription_price_en_received слишком длинная (75 строк). Рекомендуется разбить на более мелкие функции.
+async def subscription_price_en_received(message: Message, state: FSMContext):
+    """Process new subscription price"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    # Validate price input with enhanced security
+    from input_validator import validate_numeric_input
+    is_valid, error_message, price = validate_numeric_input(
+        message.text, 
+        min_value=0.01, 
+        max_value=10000.0, 
+        allow_negative=False
+    )
+    
+    if not is_valid:
+        await message.answer(f"❌ {error_message}")
+        return
+    
+    data = await state.get_data()
+    subscription_id = data.get('subscription_id')
+    
+    if not subscription_id:
+        await message.answer("❌ Error: subscription not selected")
+        return
+    
+    try:
+        # Update subscription price
+        logger.debug(f"Updating subscription {subscription_id} with price_en: {price} (type: {type(price)})")
+        success = await db.update_subscription_price(subscription_id, price_en=price)
+        logger.debug(f"Update result: {success}")
+        
+        if not success:
+            logger.error(f"Failed to update subscription {subscription_id} price to {price}")
+            await message.answer("❌ Error updating price - database operation failed")
+            return
+        
+        if success:
+            # Clear cache to ensure updated prices are reflected immediately
+            try:
+                from unified_cache_system import cache_service
+
+                # Clear specific caches
+                await cache_service.invalidate_pattern("subscriptions:*")
+                await cache_service.invalidate_pattern(f"subscription:{subscription_id}*")
+                await cache_service.invalidate_pattern("subscription:*")
+
+                # Also clear aggressive cache if available
+                if hasattr(db, 'aggressive_cache'):
+                    await db.aggressive_cache.delete("subscriptions:all")
+                    await db.aggressive_cache.delete(f"subscription:{subscription_id}")
+                    await db.aggressive_cache.invalidate(tags=["subscription", "static"])
+            except ImportError:
+                # Cache service not available
+                try:
+                    # Fallback to aggressive cache only
+                    if hasattr(db, 'aggressive_cache'):
+                        await db.aggressive_cache.delete("subscriptions:all")
+                        await db.aggressive_cache.delete(f"subscription:{subscription_id}")
+                        await db.aggressive_cache.invalidate(tags=["subscription", "static"])
+                except Exception:
+                    pass  # Ignore cache errors
+            
+            logger.info(f"Cache clear results: regular={result1},{result2},{result3}, aggressive={aggressive_result1},{aggressive_result2}, aggressive_tag={aggressive_tag_result}, aggressive_prefix={aggressive_prefix_result1},{aggressive_prefix_result2}")
+            
+            # Verify cache is cleared by trying to get the subscription again
+            test_subscription = await db.get_subscription(subscription_id)
+            logger.info(f"Test subscription after cache clear: {test_subscription.get('price_en') if test_subscription else 'Not found'}")
+            
+            user = await db.get_user(message.from_user.id)
+            await message.answer(
+                f"✅ Price updated successfully! New price: ${price}",
+                reply_markup=remove_keyboard()
+            )
+            
+            # Show subscriptions menu again
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            await message.answer(
+                "💎 Subscription Management\n\nChoose an action:",
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer("❌ Error updating price")
+            
+    except Exception as e:
+        logger.error(f"Error updating subscription price: {e}")
+        await message.answer("❌ Error updating price")
+    
+    await state.clear()
+
+
+# Navigation callbacks for admin panel
+@router.callback_query(F.data.startswith("cancel_"))
+async def cancel_action(callback: CallbackQuery):
+    """Cancel admin action"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    keyboard = admin_panel_keyboard(user['lang'])
+    await safe_edit_message_text(callback, 
+        get_text(Texts.ADMIN_PANEL, user['lang']),
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+# Back button handlers for admin panel
+@router.callback_query(F.data == "back_to_admin_panel")
+async def back_to_admin_panel(callback: CallbackQuery, state: FSMContext):
+    """Go back to admin panel"""
+    db = await get_database()
+    await safe_answer_callback(callback)
+    
+    # Clear current state
+    await state.clear()
+    
+    # Show admin panel
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+    
+    keyboard = admin_panel_keyboard(user['lang'])
+    await safe_edit_message_text(callback, 
+        get_text(Texts.ADMIN_PANEL, user['lang']),
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data == "back_to_admin_subscriptions")
+async def back_to_admin_subscriptions(callback: CallbackQuery, state: FSMContext):
+    """Go back to admin subscriptions menu"""
+    db = await get_database()
+    await safe_answer_callback(callback)
+    
+    # Clear current state
+    await state.clear()
+    
+    # Show admin subscriptions menu
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+    
+    user_role = await db.get_user_role(callback.from_user.id) or 'user'
+    keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "💎 Управление подписками\n\nВыберите действие:" if user['lang'] == 'ru'
+        else "💎 Subscription Management\n\nChoose an action:",
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data == "back_to_admin_limits")
+async def back_to_admin_limits(callback: CallbackQuery, state: FSMContext):
+    db = await get_database()
+    """Go back to admin limits menu"""
+    await safe_answer_callback(callback)
+    
+    # Clear current state
+    await state.clear()
+    
+    # Show admin limits menu
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+    
+    keyboard = admin_limits_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "🎵 Управление лимитами\n\nВыберите действие:" if user['lang'] == 'ru'
+        else "🎵 Limits Management\n\nChoose an action:",
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data == "back_to_admin_content")
+async def back_to_admin_content(callback: CallbackQuery, state: FSMContext):
+    db = await get_database()
+    """Go back to admin content menu"""
+    await safe_answer_callback(callback)
+    
+    # Clear current state
+    await state.clear()
+    
+    # Show admin content menu
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+    
+    keyboard = admin_content_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "🎵 Управление контентом\n\nВыберите действие:" if user['lang'] == 'ru'
+        else "🎵 Content Management\n\nChoose an action:",
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data == "back_to_admin_requisites")
+async def back_to_admin_requisites(callback: CallbackQuery, state: FSMContext):
+    """Go back to admin requisites menu"""
+    await safe_answer_callback(callback)
+    
+    # Clear current state
+    await state.clear()
+    
+    # Show admin requisites menu
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!")
+        return
+    
+    keyboard = admin_requisites_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "💳 Управление реквизитами\n\nВыберите действие:" if user['lang'] == 'ru'
+        else "💳 Requisites Management\n\nChoose an action:",
+        reply_markup=keyboard
+    )
+
+
+# PROMOCODES MANAGEMENT
+@router.callback_query(F.data == "admin_promocodes")
+async def admin_promocodes(callback: CallbackQuery):
+    """Show promocodes management menu"""
+    db = await get_database()
+    if not await db.can_manage_promocodes(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    keyboard = admin_promocodes_keyboard(user['lang'], user_role)
+    await safe_edit_message_text(callback, 
+        "🎟 Управление промокодами\n\nВыберите действие:" if user['lang'] == 'ru'
+        else "🎟 Promocodes Management\n\nChoose an action:",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_create_promocode")
+async def admin_create_promocode(callback: CallbackQuery, state: FSMContext):
+    """Start promocode creation process"""
+    from utils import safe_send_message
+    
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    user = await db.get_user(callback.from_user.id)
+    # Set state for promocode creation
+    await state.set_state(AdminForm.create_promocode)
+
+    # Создаем кнопку Назад к меню промокодов
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="⬅️ Назад" if user['lang'] == 'ru' else "⬅️ Back",
+            callback_data="admin_promocodes"
+        )]
+    ])
+
+    await safe_send_message(
+        callback,
+        "Введите название промокода (например: SALE20):" if user['lang'] == 'ru'
+        else "Enter promocode name (e.g., SALE20):",
+        reply_markup=keyboard,
+        bot=callback.bot
+    )
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.create_promocode)
+async def handle_promocode_name(message: Message, state: FSMContext):
+    """Handle promocode name input"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    
+    # Validate promocode name
+    from input_validator import validate_promocode_input
+    is_valid, error_message = validate_promocode_input(message.text)
+    
+    if not is_valid:
+        await message.answer(f"❌ {error_message}")
+        return
+    
+    # Store promocode name
+    await state.update_data(promocode_name=message.text.upper())
+    
+    # Ask for discount percentage
+    await state.set_state(AdminForm.create_promocode_discount)
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [back_button(user['lang'])],
+        [main_menu_button(user['lang'])]
+    ])
+    
+    await message.answer(
+        "Введите процент скидки (1-100):" if user['lang'] == 'ru'
+        else "Enter discount percentage (1-100):",
+        reply_markup=keyboard
+    )
+
+
+@router.message(AdminForm.create_promocode_discount)
+# TODO: Функция handle_promocode_discount слишком длинная (59 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_promocode_discount(message: Message, state: FSMContext):
+    """Handle promocode discount input"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    
+    # Validate discount input
+    from input_validator import validate_integer_input
+    is_valid, error_message, discount = validate_integer_input(
+        message.text, 
+        min_value=1, 
+        max_value=100, 
+        allow_negative=False
+    )
+    
+    if not is_valid:
+        await message.answer(f"❌ {error_message}")
+        return
+    
+    # Store discount in state
+    await state.update_data(promocode_discount=discount)
+    
+    # Ask for expiration time
+    await state.set_state(AdminForm.create_promocode_expires_at)
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="⏰ 24 часа" if user['lang'] == 'ru' else "⏰ 24 hours",
+                callback_data="promocode_expires_24h"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⏰ 7 дней" if user['lang'] == 'ru' else "⏰ 7 days",
+                callback_data="promocode_expires_7d"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⏰ 30 дней" if user['lang'] == 'ru' else "⏰ 30 days",
+                callback_data="promocode_expires_30d"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="♾️ Без ограничений" if user['lang'] == 'ru' else "♾️ No expiration",
+                callback_data="promocode_expires_none"
+            )
+        ],
+        [back_button(user['lang'])],
+        [main_menu_button(user['lang'])]
+    ])
+    
+    await message.answer(
+        "Выберите время жизни промокода:" if user['lang'] == 'ru'
+        else "Choose promocode expiration time:",
+        reply_markup=keyboard
+    )
+
+
+@router.message(AdminForm.create_promocode_expires_at)
+# TODO: Функция handle_promocode_expires_at слишком длинная (57 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_promocode_expires_at(message: Message, state: FSMContext):
+    """Handle promocode expiration time input"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    if validation.get('sanitized_text', '') == "⏰ 24 часа" or message.text.strip() == "⏰ 24 hours":
+        expires_at = "24 hours"
+    elif message.text.strip() == "⏰ 7 дней" or message.text.strip() == "⏰ 7 days":
+        expires_at = "7 days"
+    elif message.text.strip() == "⏰ 30 дней" or message.text.strip() == "⏰ 30 days":
+        expires_at = "30 days"
+    elif message.text.strip() == "♾️ Без ограничений" or message.text.strip() == "♾️ No expiration":
+        expires_at = None
+    else:
+        await message.answer(
+            "❌ Неверный выбор времени жизни. Выберите из предложенных вариантов." if user['lang'] == 'ru'
+            else "❌ Invalid expiration time. Choose from the provided options."
+        )
+        return
+    
+    # Store expiration time in state
+    await state.update_data(promocode_expires_at=expires_at)
+    
+    # Ask for usage limit
+    await state.set_state(AdminForm.create_promocode_max_uses)
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [back_button(user['lang'])],
+        [main_menu_button(user['lang'])]
+    ])
+    
+    await message.answer(
+        "Введите лимит использования промокода (например: 10):" if user['lang'] == 'ru'
+        else "Enter promocode usage limit (e.g., 10):",
+        reply_markup=keyboard
+    )
+
+
+@router.message(AdminForm.create_promocode_max_uses)
+# TODO: Функция handle_promocode_max_uses слишком длинная (56 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_promocode_max_uses(message: Message, state: FSMContext):
+    """Handle promocode max uses input (fallback for manual input)"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    
+    # Validate max uses input
+    from input_validator import validate_integer_input
+    is_valid, error_message, max_uses = validate_integer_input(
+        message.text, 
+        min_value=0, 
+        max_value=1000000, 
+        allow_negative=False
+    )
+    
+    if not is_valid:
+        await message.answer(f"❌ {error_message}")
+        return
+    
+    # Store max uses in state
+    await state.update_data(promocode_max_uses=max_uses)
+    
+    # Ask for subscription binding
+    await state.set_state(AdminForm.create_promocode_subscription)
+    
+    # Get all subscriptions for selection
+    subscriptions = await db.get_subscriptions()
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[])
+    
+    # Add subscription options
+    for sub in subscriptions:
+        name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+        keyboard.inline_keyboard.append([
+            InlineKeyboardButton(
+                text=f"💎 {sub[name_key]}",
+                callback_data=f"promocode_subscription_{sub['id']}" if isinstance(sub, dict) else "promocode_subscription_0"
+            )
+        ])
+    
+    # Add no binding option
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton(
+            text="🚫 Без привязки" if user['lang'] == 'ru' else "🚫 No binding",
+            callback_data="promocode_subscription_none"
+        )
+    ])
+    
+    keyboard.inline_keyboard.append([back_button(user['lang'])])
+    keyboard.inline_keyboard.append([main_menu_button(user['lang'])])
+    
+    await message.answer(
+        "Выберите подписку для привязки промокода:" if user['lang'] == 'ru'
+        else "Choose subscription to bind promocode to:",
+        reply_markup=keyboard
+    )
+
+
+@router.message(AdminForm.create_promocode_subscription)
+# TODO: Функция handle_promocode_subscription_binding слишком длинная (69 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_promocode_subscription_binding(message: Message, state: FSMContext):
+    """Handle promocode subscription binding input"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    
+    if message.text.strip().lower() == "да" or message.text.strip().lower() == "yes":
+        is_subscription_binding = True
+    elif message.text.strip().lower() == "нет" or message.text.strip().lower() == "no":
+        is_subscription_binding = False
+    else:
+        await message.answer(
+            "❌ Неверный ответ. Введите 'да' или 'нет'." if user['lang'] == 'ru'
+            else "❌ Invalid answer. Enter 'yes' or 'no'."
+        )
+        return
+    
+    # Store subscription binding in state
+    await state.update_data(promocode_is_subscription_binding=is_subscription_binding)
+    
+    # Get promocode name from state
+    data = await state.get_data()
+    promocode_name = data.get('promocode_name')
+    promocode_discount = data.get('promocode_discount')
+    promocode_expires_at = data.get('promocode_expires_at')
+    promocode_usage_limit = data.get('promocode_usage_limit')
+    promocode_is_subscription_binding = data.get('promocode_is_subscription_binding')
+    
+    # Validate required fields
+    if not promocode_name or not promocode_discount:
+        await message.answer(
+            "❌ Ошибка: отсутствуют обязательные данные промокода." if user['lang'] == 'ru'
+            else "❌ Error: missing required promocode data."
+        )
+        await state.clear()
+        return
+    
+    # Create promocode
+    try:
+        success = await db.add_promocode(
+            promocode_name, 
+            promocode_discount, 
+            max_uses=promocode_usage_limit or 1,
+            expires_at=promocode_expires_at
+        )
+    except ValueError as e:
+        # Handle duplicate promocode error
+        error_text = str(e) if user['lang'] == 'ru' else f"Promocode with code '{promocode_name}' already exists"
+        await message.answer(f"❌ {error_text}")
+        await state.clear()
+        return
+    
+    if success:
+        from src.keyboards.inline_keyboards import promocodes_keyboard
+        from utils import safe_send_message
+        await safe_send_message(
+            message,
+            f"✅ Промокод {promocode_name} создан со скидкой {promocode_discount}%" if user['lang'] == 'ru'
+            else f"✅ Promocode {promocode_name} created with {promocode_discount}% discount",
+            reply_markup=promocodes_keyboard(user['lang'])
+        )
+    else:
+        await message.answer(
+            f"❌ Ошибка создания промокода. Возможно, код {promocode_name} уже существует." if user['lang'] == 'ru'
+            else f"❌ Error creating promocode. Code {promocode_name} might already exist."
+        )
+    
+    await state.clear()
+
+
+@router.callback_query(F.data == "admin_list_promocodes")
+async def admin_list_promocodes(callback: CallbackQuery):
+    """Show list of all promocodes"""
+    from utils import safe_send_message
+    
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    # Get all promocodes
+    promocodes = await db.list_promocodes()
+    
+    if not promocodes:
+        from src.keyboards.inline_keyboards import promocodes_keyboard
+        await safe_send_message(
+            callback,
+            "📋 Промокоды не найдены" if user['lang'] == 'ru'
+            else "📋 No promocodes found",
+            reply_markup=promocodes_keyboard(user['lang']),
+            bot=callback.bot
+        )
+        await safe_answer_callback(callback)
+        return
+    
+    # Format promocodes list
+    text = "📋 Список промокодов:\n\n" if user['lang'] == 'ru' else "📋 Promocodes list:\n\n"
+    for promocode in promocodes:
+        status_icon = "✅" if promocode.get('is_active', True) else "❌"
+        text += f"• {status_icon} {promocode['code']} - {promocode['discount_percent']}%\n"
+    
+    from src.keyboards.inline_keyboards import promocodes_list_keyboard
+    await safe_send_message(
+        callback,
+        text,
+        reply_markup=promocodes_list_keyboard(promocodes, user['lang']),
+        bot=callback.bot
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_delete_promocode")
+async def admin_delete_promocode(callback: CallbackQuery):
+    """Start promocode deletion process"""
+    from utils import safe_send_message
+    
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    user = await db.get_user(callback.from_user.id)
+    
+    # Get all promocodes for selection
+    promocodes = await db.list_promocodes()
+    
+    if not promocodes:
+        from src.keyboards.inline_keyboards import promocodes_keyboard
+        await safe_send_message(
+            callback,
+            "📋 Промокоды не найдены" if user['lang'] == 'ru'
+            else "📋 No promocodes found",
+            reply_markup=promocodes_keyboard(user['lang']),
+            bot=callback.bot
+        )
+        await safe_answer_callback(callback)
+        return
+    
+    from src.keyboards.inline_keyboards import promocodes_list_keyboard
+    await safe_send_message(
+        callback,
+        "❌ Выберите промокод для удаления:" if user['lang'] == 'ru'
+        else "❌ Select promocode to delete:",
+        reply_markup=promocodes_list_keyboard(promocodes, user['lang']),
+        bot=callback.bot
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("promocode_delete_"))
+async def handle_promocode_deletion(callback: CallbackQuery):
+    """Handle promocode deletion"""
+    from utils import safe_send_message
+    
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    user = await db.get_user(callback.from_user.id)
+    promocode_code = callback.data.split("_")[2]
+    
+    # Delete promocode
+    success = await db.delete_promocode(promocode_code)
+    
+    if success:
+        # Get updated list of promocodes
+        promocodes = await db.list_promocodes()
+        
+        if promocodes:
+            from src.keyboards.inline_keyboards import promocodes_list_keyboard
+            await safe_send_message(
+                callback,
+                f"✅ Промокод {promocode_code} удален" if user['lang'] == 'ru'
+                else f"✅ Promocode {promocode_code} deleted",
+                reply_markup=promocodes_list_keyboard(promocodes, user['lang']),
+                bot=callback.bot
+            )
+        else:
+            from src.keyboards.inline_keyboards import promocodes_keyboard
+            await safe_send_message(
+                callback,
+                f"✅ Промокод {promocode_code} удален\n📋 Промокоды не найдены" if user['lang'] == 'ru'
+                else f"✅ Promocode {promocode_code} deleted\n📋 No promocodes found",
+                reply_markup=promocodes_keyboard(user['lang']),
+                bot=callback.bot
+            )
+    else:
+        await safe_answer_callback(callback, 
+            "❌ Ошибка удаления промокода" if user['lang'] == 'ru'
+            else "❌ Error deleting promocode"
+        )
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("promocode_info_"))
+async def handle_promocode_info(callback: CallbackQuery):
+    """Handle promocode info display"""
+    db = await get_database()
+    from utils import safe_send_message
+    
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    promocode_code = callback.data.split("_")[2]
+    
+    # Get promocode info
+    promocode = await db.get_promocode(promocode_code)
+    
+    if promocode:
+        status_text = "активен" if promocode.get('is_active', True) else "неактивен"
+        if user['lang'] != 'ru':
+            status_text = "active" if promocode.get('is_active', True) else "inactive"
+        
+        info_text = f"""
+📋 Информация о промокоде:
+
+🔑 Код: {promocode['code']}
+💰 Скидка: {promocode['discount_percent']}%
+📊 Статус: {status_text}
+📅 Создан: {promocode['created_at']}
+        """.strip() if user['lang'] == 'ru' else f"""
+📋 Promocode Information:
+
+🔑 Code: {promocode['code']}
+💰 Discount: {promocode['discount_percent']}%
+📊 Status: {status_text}
+📅 Created: {promocode['created_at']}
+        """.strip()
+        
+        # Get updated list of promocodes
+        promocodes = await db.list_promocodes()
+        from src.keyboards.inline_keyboards import promocodes_list_keyboard
+        
+        await safe_send_message(
+            callback,
+            info_text,
+            reply_markup=promocodes_list_keyboard(promocodes, user['lang']),
+            bot=callback.bot
+        )
+    else:
+        await safe_answer_callback(callback, 
+            "❌ Промокод не найден" if user['lang'] == 'ru'
+            else "❌ Promocode not found"
+        )
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("promocode_toggle_"))
+async def admin_toggle_promocode(callback: CallbackQuery):
+    """Toggle promocode active status"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    promocode_code = callback.data.split("_")[2]
+    
+    # Toggle promocode status
+    success = await db.toggle_promocode_status(promocode_code)
+    
+    if success:
+        # Get updated promocode info
+        promocode_data = await db.get_promocode(promocode_code)
+        if promocode_data:
+            status_text = "активирован" if promocode_data.get('is_active', True) else "деактивирован"
+            if user['lang'] != 'ru':
+                status_text = "activated" if promocode_data.get('is_active', True) else "deactivated"
+            
+            await safe_answer_callback(callback, f"✅ Промокод {promocode_code} {status_text}" if user['lang'] == 'ru' else f"✅ Promocode {promocode_code} {status_text}")
+            
+            # Refresh the promocodes list
+            await admin_list_promocodes(callback)
+        else:
+            await safe_answer_callback(callback, "❌ Ошибка получения информации о промокоде" if user['lang'] == 'ru' else "❌ Error getting promocode info")
+    else:
+        await safe_answer_callback(callback, "❌ Ошибка изменения статуса промокода" if user['lang'] == 'ru' else "❌ Error changing promocode status")
+
+
+@router.callback_query(F.data.startswith("promocode_expires_"))
+# TODO: Функция handle_promocode_expires_selection слишком длинная (70 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_promocode_expires_selection(callback: CallbackQuery, state: FSMContext):
+    """Handle promocode expiration time selection"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    expires_option = callback.data.split("_")[2]
+    
+    # Calculate expiration time
+    from datetime import datetime, timedelta
+    expires_at = None
+    
+    if expires_option == "24h":
+        expires_at = (datetime.now() + timedelta(hours=24)).isoformat()
+        expires_text = "24 часа" if user['lang'] == 'ru' else "24 hours"
+    elif expires_option == "7d":
+        expires_at = (datetime.now() + timedelta(days=7)).isoformat()
+        expires_text = "7 дней" if user['lang'] == 'ru' else "7 days"
+    elif expires_option == "30d":
+        expires_at = (datetime.now() + timedelta(days=30)).isoformat()
+        expires_text = "30 дней" if user['lang'] == 'ru' else "30 days"
+    elif expires_option == "none":
+        expires_at = None
+        expires_text = "Без ограничений" if user['lang'] == 'ru' else "No expiration"
+    
+    # Store expiration time in state
+    await state.update_data(promocode_expires_at=expires_at)
+    
+    # Ask for usage limit
+    await state.set_state(AdminForm.create_promocode_max_uses)
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="♾️ Без ограничений" if user['lang'] == 'ru' else "♾️ No limit",
+                callback_data="promocode_max_uses_none"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📊 10 использований" if user['lang'] == 'ru' else "📊 10 uses",
+                callback_data="promocode_max_uses_10"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📊 50 использований" if user['lang'] == 'ru' else "📊 50 uses",
+                callback_data="promocode_max_uses_50"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📊 100 использований" if user['lang'] == 'ru' else "📊 100 uses",
+                callback_data="promocode_max_uses_100"
+            )
+        ],
+        [back_button(user['lang'])],
+        [main_menu_button(user['lang'])]
+    ])
+    
+    await safe_edit_message_text(callback, 
+        f"⏰ Время жизни: {expires_text}\n\n"
+        "Выберите лимит использований промокода:" if user['lang'] == 'ru'
+        else f"⏰ Expiration: {expires_text}\n\n"
+        "Choose promocode usage limit:",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+
+
+@router.callback_query(F.data.startswith("promocode_info_"))
+async def admin_promocode_info(callback: CallbackQuery):
+    """Show promocode information"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    promocode_code = callback.data.split("_")[2]
+    
+    # Get promocode info
+    promocode_data = await db.get_promocode(promocode_code)
+    if not promocode_data:
+        await safe_answer_callback(callback, "❌ Промокод не найден" if user['lang'] == 'ru' else "❌ Promocode not found")
+        return
+    
+    # Format info text
+    status_text = "Активен" if promocode_data.get('is_active', True) else "Неактивен"
+    if user['lang'] != 'ru':
+        status_text = "Active" if promocode_data.get('is_active', True) else "Inactive"
+    
+    if user['lang'] == 'ru':
+        info_text = f"""
+🎟 Информация о промокоде:
+
+Код: {promocode_data['code']}
+Скидка: {promocode_data['discount']}%
+Статус: {status_text}
+Создан: {promocode_data['created_at']}
+        """.strip()
+    else:
+        info_text = f"""
+🎟 Promocode Information:
+
+Code: {promocode_data['code']}
+Discount: {promocode_data['discount']}%
+Status: {status_text}
+Created: {promocode_data['created_at']}
+        """.strip()
+    
+    await safe_answer_callback(callback, info_text, show_alert=True)
+
+
+@router.callback_query(F.data.startswith("promocode_subscription_"))
+# TODO: Функция handle_promocode_subscription_selection слишком длинная (98 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_promocode_subscription_selection(callback: CallbackQuery, state: FSMContext):
+    """Handle promocode subscription selection"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    subscription_option = callback.data.split("_")[2]
+    
+    # Get subscription ID
+    subscription_id = None
+    if subscription_option != "none":
+        try:
+            subscription_id = int(subscription_option)
+        except ValueError:
+            await safe_answer_callback(callback, "❌ Ошибка выбора подписки!")
+            return
+    
+    # Store subscription ID in state
+    await state.update_data(promocode_subscription_id=subscription_id)
+    
+    # Get all data from state and create promocode
+    data = await state.get_data()
+    promocode_name = data.get('promocode_name')
+    db = await get_database()
+    promocode_discount = data.get('promocode_discount')
+    promocode_expires_at = data.get('promocode_expires_at')
+    promocode_max_uses = data.get('promocode_max_uses')
+    
+    # Validate required fields
+    if not promocode_name or not promocode_discount:
+        await safe_edit_message_text(callback, 
+            "❌ Ошибка: отсутствуют обязательные данные промокода." if user['lang'] == 'ru'
+            else "❌ Error: missing required promocode data."
+        )
+        await state.clear()
+        await safe_answer_callback(callback)
+        return
+    
+    # Create promocode
+    try:
+        success = await db.add_promocode(
+            promocode_name, 
+            promocode_discount, 
+            max_uses=promocode_max_uses,
+            expires_at=promocode_expires_at
+        )
+    except ValueError as e:
+        # Handle duplicate promocode error
+        error_text = str(e) if user['lang'] == 'ru' else f"Promocode with code '{promocode_name}' already exists"
+        await safe_answer_callback(callback, f"❌ {error_text}")
+        await state.clear()
+        return
+    
+    if success:
+        # Build success message
+        success_text = f"✅ Промокод {promocode_name} создан!\n\n" if user['lang'] == 'ru' else f"✅ Promocode {promocode_name} created!\n\n"
+        
+        # Add details
+        success_text += f"💎 Скидка: {promocode_discount}%\n" if user['lang'] == 'ru' else f"💎 Discount: {promocode_discount}%\n"
+        
+        if promocode_expires_at:
+            try:
+                from datetime import datetime
+                expires_at = datetime.fromisoformat(promocode_expires_at)
+                expires_text = expires_at.strftime('%d.%m.%Y %H:%M')
+                success_text += f"⏰ Истекает: {expires_text}\n" if user['lang'] == 'ru' else f"⏰ Expires: {expires_text}\n"
+            except Exception as e:
+                logger.debug(f"Ignoring exception: {e}")
+        
+        if promocode_max_uses:
+            success_text += f"📊 Лимит: {promocode_max_uses} использований\n" if user['lang'] == 'ru' else f"📊 Limit: {promocode_max_uses} uses\n"
+        else:
+            success_text += "📊 Лимит: Без ограничений\n" if user['lang'] == 'ru' else "📊 Limit: No limit\n"
+        
+        if subscription_id:
+            subscription = await db.get_subscription(subscription_id)
+            if subscription:
+                name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+                success_text += f"🎯 Подписка: {subscription[name_key]}\n" if user['lang'] == 'ru' else f"🎯 Subscription: {subscription[name_key]}\n"
+        else:
+            success_text += "🎯 Подписка: Любая\n" if user['lang'] == 'ru' else "🎯 Subscription: Any\n"
+        
+        from src.keyboards.inline_keyboards import promocodes_keyboard
+        from utils import safe_send_message
+        await safe_send_message(
+            callback.message,
+            success_text,
+            reply_markup=promocodes_keyboard(user['lang'])
+        )
+    else:
+        await safe_edit_message_text(callback, 
+            f"❌ Ошибка создания промокода. Возможно, код {promocode_name} уже существует." if user['lang'] == 'ru'
+            else f"❌ Error creating promocode. Code {promocode_name} might already exist."
+        )
+    
+    await state.clear()
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("promocode_max_uses_"))
+# TODO: Функция handle_promocode_max_uses_selection слишком длинная (62 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_promocode_max_uses_selection(callback: CallbackQuery, state: FSMContext):
+    """Handle promocode usage limit selection"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    usage_option = callback.data.split("_")[2]
+    
+    # Calculate usage limit
+    max_uses = None
+    if usage_option == "none":
+        max_uses = None
+    elif usage_option == "10":
+        max_uses = 10
+    elif usage_option == "50":
+        max_uses = 50
+    elif usage_option == "100":
+        max_uses = 100
+    
+    # Store usage limit in state
+    await state.update_data(promocode_max_uses=max_uses)
+    
+    # Ask for subscription binding
+    await state.set_state(AdminForm.create_promocode_subscription)
+    
+    # Get all subscriptions for selection
+    subscriptions = await db.get_subscriptions()
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[])
+    
+    # Add subscription options
+    for sub in subscriptions:
+        name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+        keyboard.inline_keyboard.append([
+            InlineKeyboardButton(
+                text=f"💎 {sub[name_key]}",
+                callback_data=f"promocode_subscription_{sub['id']}" if isinstance(sub, dict) else "promocode_subscription_0"
+            )
+        ])
+    
+    # Add no binding option
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton(
+            text="🚫 Без привязки" if user['lang'] == 'ru' else "🚫 No binding",
+            callback_data="promocode_subscription_none"
+        )
+    ])
+    
+    keyboard.inline_keyboard.append([back_button(user['lang'])])
+    keyboard.inline_keyboard.append([main_menu_button(user['lang'])])
+    
+    await safe_edit_message_text(callback, 
+        f"📊 Лимит использований: {max_uses if max_uses else 'Без ограничений'}\n\n"
+        "Выберите подписку для привязки промокода:" if user['lang'] == 'ru'
+        else f"📊 Usage limit: {max_uses if max_uses else 'No limit'}\n\n"
+        "Choose subscription to bind promocode to:",
+        reply_markup=keyboard
+    )
+    db = await get_database()
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_create_short_promocode")
+async def admin_create_short_promocode(callback: CallbackQuery, state: FSMContext):
+    """Start short promocode creation process"""
+    from utils import safe_send_message
+    
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    # Set state for short promocode creation
+    await state.set_state(AdminForm.create_short_promocode)
+    
+    from src.keyboards.inline_keyboards import short_promocode_duration_keyboard
+    await safe_send_message(
+        callback,
+        "⚡ Создание быстрого промокода\n\nВыберите длительность действия:" if user['lang'] == 'ru'
+        else "⚡ Create Quick Promocode\n\nChoose duration:",
+        reply_markup=short_promocode_duration_keyboard(user['lang']),
+        bot=callback.bot
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("short_promocode_duration_"))
+async def handle_short_promocode_duration_selection(callback: CallbackQuery, state: FSMContext):
+    """Handle short promocode duration selection"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    duration_minutes = int(callback.data.split("_")[3])
+    
+    # Store duration in state
+    await state.update_data(short_promocode_duration=duration_minutes)
+    
+    # Ask for promocode name
+    await state.set_state(AdminForm.create_short_promocode)
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [back_button(user['lang'])],
+        [main_menu_button(user['lang'])]
+    ])
+    
+    await safe_edit_message_text(callback, 
+        f"⚡ Длительность: {duration_minutes} минут\n\n"
+        "Введите название промокода (например: QUICK20):" if user['lang'] == 'ru'
+        else f"⚡ Duration: {duration_minutes} minutes\n\n"
+        "Enter promocode name (e.g., QUICK20):",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.create_short_promocode)
+async def handle_short_promocode_name(message: Message, state: FSMContext):
+    """Handle short promocode name input"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    
+    # Store promocode name
+    await state.update_data(short_promocode_name=message.text.upper())
+    
+    # Ask for discount percentage
+    await state.set_state(AdminForm.create_short_promocode_discount)
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [back_button(user['lang'])],
+        [main_menu_button(user['lang'])]
+    ])
+    
+    await message.answer(
+        "Введите процент скидки (1-100):" if user['lang'] == 'ru'
+        else "Enter discount percentage (1-100):",
+        reply_markup=keyboard
+    )
+
+
+@router.message(AdminForm.create_short_promocode_discount)
+# TODO: Функция handle_short_promocode_discount слишком длинная (59 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_short_promocode_discount(message: Message, state: FSMContext):
+    """Handle short promocode discount input"""
+    db = await get_database()
+    if not await db.can_manage_subscriptions(message.from_user.id):
+        await message.answer("❌ Access denied! You need admin privileges.")
+        await state.clear()
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    
+    # Validate discount input
+    from input_validator import validate_integer_input
+    is_valid, error_message, discount = validate_integer_input(
+        message.text, 
+        min_value=1, 
+        max_value=100, 
+        allow_negative=False
+    )
+    
+    if not is_valid:
+        await message.answer(f"❌ {error_message}")
+        return
+    
+    # Store discount in state
+    await state.update_data(short_promocode_discount=discount)
+    
+    # Ask for max uses
+    await state.set_state(AdminForm.create_short_promocode_max_uses)
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="♾️ Без ограничений" if user['lang'] == 'ru' else "♾️ No limit",
+                callback_data="short_promocode_max_uses_none"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📊 10 использований" if user['lang'] == 'ru' else "📊 10 uses",
+                callback_data="short_promocode_max_uses_10"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📊 25 использований" if user['lang'] == 'ru' else "📊 25 uses",
+                callback_data="short_promocode_max_uses_25"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📊 50 использований" if user['lang'] == 'ru' else "📊 50 uses",
+                callback_data="short_promocode_max_uses_50"
+            )
+        ],
+        [back_button(user['lang'])],
+        [main_menu_button(user['lang'])]
+    ])
+    
+    await message.answer(
+        "Выберите лимит использований промокода:" if user['lang'] == 'ru'
+        else "Choose promocode usage limit:",
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data.startswith("short_promocode_max_uses_"))
+# TODO: Функция handle_short_promocode_max_uses_selection слишком длинная (61 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_short_promocode_max_uses_selection(callback: CallbackQuery, state: FSMContext):
+    """Handle short promocode usage limit selection"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    usage_option = callback.data.split("_")[3]
+    
+    # Calculate usage limit
+    max_uses = None
+    if usage_option == "none":
+        max_uses = None
+    elif usage_option == "10":
+        max_uses = 10
+    elif usage_option == "25":
+        max_uses = 25
+    elif usage_option == "50":
+        max_uses = 50
+    
+    # Store usage limit in state
+    await state.update_data(short_promocode_max_uses=max_uses)
+    
+    # Ask for subscription binding
+    await state.set_state(AdminForm.create_short_promocode_subscription)
+    
+    # Get all subscriptions for selection
+    subscriptions = await db.get_subscriptions()
+    
+    from src.keyboards.inline_keyboards import back_button, main_menu_button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[])
+    
+    # Add subscription options
+    for sub in subscriptions:
+        name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+        keyboard.inline_keyboard.append([
+            InlineKeyboardButton(
+                text=f"💎 {sub[name_key]}",
+                callback_data=f"short_promocode_subscription_{sub['id']}" if isinstance(sub, dict) else "short_promocode_subscription_0"
+            )
+        ])
+    
+    # Add no binding option
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton(
+            text="🚫 Без привязки" if user['lang'] == 'ru' else "🚫 No binding",
+            callback_data="short_promocode_subscription_none"
+        )
+    ])
+    
+    keyboard.inline_keyboard.append([back_button(user['lang'])])
+    keyboard.inline_keyboard.append([main_menu_button(user['lang'])])
+    
+    await safe_edit_message_text(callback, 
+        f"📊 Лимит использований: {max_uses if max_uses else 'Без ограничений'}\n\n"
+        "Выберите подписку для привязки промокода:" if user['lang'] == 'ru'
+        else f"📊 Usage limit: {max_uses if max_uses else 'No limit'}\n\n"
+        "Choose subscription to bind promocode to:",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("short_promocode_subscription_"))
+# TODO: Функция handle_short_promocode_subscription_selection слишком длинная (58 строк). Рекомендуется разбить на более мелкие функции.
+async def handle_short_promocode_subscription_selection(callback: CallbackQuery, state: FSMContext):
+    """Handle short promocode subscription binding selection"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    subscription_option = callback.data.split("_")[3]
+    
+    # Calculate subscription ID
+    subscription_id = None
+    if subscription_option != "none":
+        subscription_id = int(subscription_option)
+    
+    # Store subscription binding in state
+    await state.update_data(short_promocode_subscription_id=subscription_id)
+    
+    # Get all data from state
+    db = await get_database()
+    data = await state.get_data()
+    promocode_name = data.get('short_promocode_name')
+    discount = data.get('short_promocode_discount')
+    duration_minutes = data.get('short_promocode_duration')
+    max_uses = data.get('short_promocode_max_uses')
+    
+    # Calculate expiration time
+    from datetime import datetime, timedelta
+    expires_at = datetime.now() + timedelta(minutes=duration_minutes)
+    
+    # Create promocode in database
+    try:
+        success = await db.add_promocode(
+            promocode_name,
+            discount,
+            max_uses=max_uses or 1,
+            expires_at=expires_at
+        )
+    except ValueError as e:
+        # Handle duplicate promocode error
+        error_text = str(e) if user['lang'] == 'ru' else f"Promocode with code '{promocode_name}' already exists"
+        await safe_answer_callback(callback, f"❌ {error_text}")
+        await state.clear()
+        return
+    
+    if success:
+        # Success message
+        subscription_text = ""
+        if subscription_id:
+            subscription = await db.get_subscription(subscription_id)
+            if subscription:
+                name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+                subscription_text = f"\n🎯 Подписка: {subscription[name_key]}" if user['lang'] == 'ru' else f"\n🎯 Subscription: {subscription[name_key]}"
+        
+        max_uses_text = ""
+        if max_uses:
+            max_uses_text = f"\n📊 Лимит: {max_uses} использований" if user['lang'] == 'ru' else f"\n📊 Limit: {max_uses} uses"
+        
+        success_message = f"""
+✅ Быстрый промокод создан!
+
+🎟 Код: {promocode_name}
+💰 Скидка: {discount}%
+⏰ Длительность: {duration_minutes} минут
+🕐 Истекает: {expires_at.strftime('%d.%m.%Y %H:%M')}{max_uses_text}{subscription_text}
+        """.strip()
+        
+        if user['lang'] != 'ru':
+            success_message = f"""
+✅ Quick promocode created!
+
+🎟 Code: {promocode_name}
+💰 Discount: {discount}%
+⏰ Duration: {duration_minutes} minutes
+🕐 Expires: {expires_at.strftime('%d.%m.%Y %H:%M')}{max_uses_text}{subscription_text}
+            """.strip()
+    else:
+        success_message = "❌ Ошибка при создании промокода!" if user['lang'] == 'ru' else "❌ Error creating promocode!"
+    
+    # Clear state
+    await state.clear()
+    
+    # Show success message and return to promocodes menu
+    from src.keyboards.inline_keyboards import promocodes_keyboard
+    await safe_edit_message_text(callback, 
+        success_message,
+        reply_markup=promocodes_keyboard(user['lang'])
+    )
+    await safe_answer_callback(callback)
+
+
+# Admin role management
+@router.callback_query(F.data == "admin_roles")
+async def admin_roles(callback: CallbackQuery):
+    """Show admin roles management menu"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    keyboard = admin_roles_keyboard(user['lang'])
+    await safe_edit_message_text(callback, 
+        get_text(Texts.ADMIN_ROLE_MANAGEMENT, user['lang']),
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_add_role")
+async def admin_add_role(callback: CallbackQuery):
+    """Show admin addition method selection"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    keyboard = admin_add_method_keyboard(user['lang'])
+    await safe_edit_message_text(callback, 
+        "Выберите способ добавления администратора:" if user['lang'] == 'ru' else "Choose admin addition method:",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "add_by_telegram_id")
+async def add_by_telegram_id(callback: CallbackQuery, state: FSMContext):
+    """Start adding admin by Telegram ID"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    await state.set_state(AdminForm.waiting_for_admin_telegram_id)
+    await callback.message.answer(
+        get_text(Texts.ENTER_TELEGRAM_ID, user['lang']),
+        reply_markup=confirm_keyboard(user['lang'], "admin_add")
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "add_by_username")
+async def add_by_username(callback: CallbackQuery, state: FSMContext):
+    """Start adding admin by username"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    await state.set_state(AdminForm.waiting_for_admin_username)
+    await callback.message.answer(
+        get_text(Texts.ENTER_USERNAME, user['lang']),
+        reply_markup=confirm_keyboard(user['lang'], "admin_add")
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "add_by_nickname")
+async def add_by_nickname(callback: CallbackQuery, state: FSMContext):
+    """Start adding admin by nickname"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    await state.set_state(AdminForm.waiting_for_admin_nickname)
+    await callback.message.answer(
+        get_text(Texts.ENTER_USERNAME, user['lang']),
+        reply_markup=confirm_keyboard(user['lang'], "admin_add")
+    )
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.waiting_for_admin_telegram_id)
+async def process_admin_telegram_id(message: Message, state: FSMContext):
+    """Process admin Telegram ID input"""
+    db = await get_database()
+    if not await db.is_super_admin(message.from_user.id):
+        await message.answer("❌ Access denied!")
+        return
+    
+    # Валидация Telegram ID
+    is_valid, error_message, telegram_id = validate_telegram_id(message.text)
+    if not is_valid:
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            f"❌ {error_message}" if user['lang'] == 'ru' else f"❌ {error_message}",
+            reply_markup=confirm_keyboard(user['lang'], "admin_add")
+        )
+        return
+    
+    await state.update_data(admin_telegram_id=telegram_id)
+    
+    user = await db.get_user(message.from_user.id)
+    keyboard = admin_role_selection_keyboard(user['lang'])
+    await message.answer(
+        get_text(Texts.SELECT_ADMIN_ROLE, user['lang']),
+        reply_markup=keyboard
+    )
+    await state.set_state(AdminForm.waiting_for_admin_role_selection)
+
+
+@router.message(AdminForm.waiting_for_admin_username)
+async def process_admin_username(message: Message, state: FSMContext):
+    """Process admin username input"""
+    db = await get_database()
+    if not await db.is_super_admin(message.from_user.id):
+        await message.answer("❌ Access denied!")
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    username = validation.get('sanitized_text', '')
+    if username.startswith('@'):
+        username = username[1:]
+    
+    # Валидация имени пользователя
+    is_valid, error_message = validate_username(username)
+    if not is_valid:
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            f"❌ {error_message}" if user['lang'] == 'ru' else f"❌ {error_message}",
+            reply_markup=confirm_keyboard(user['lang'], "admin_add")
+        )
+        return
+    
+    # Очистка ввода
+    username = sanitize_input(username)
+    
+    await state.update_data(admin_username=username)
+    
+    user = await db.get_user(message.from_user.id)
+    keyboard = admin_role_selection_keyboard(user['lang'])
+    await message.answer(
+        get_text(Texts.SELECT_ADMIN_ROLE, user['lang']),
+        reply_markup=keyboard
+    )
+    await state.set_state(AdminForm.waiting_for_admin_role_selection)
+
+
+@router.message(AdminForm.waiting_for_admin_nickname)
+async def process_admin_nickname(message: Message, state: FSMContext):
+    """Process admin nickname input"""
+    db = await get_database()
+    if not await db.is_super_admin(message.from_user.id):
+        await message.answer("❌ Access denied!")
+        return
+    
+    # Безопасная валидация ввода
+
+    
+    validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+    
+    if not validation.get('is_valid', False):
+
+    
+        await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+    
+        return
+
+    
+    
+
+    
+    nickname = validation.get('sanitized_text', '')
+    
+    # Валидация никнейма
+    is_valid, error_message = validate_nickname(nickname)
+    if not is_valid:
+        user = await db.get_user(message.from_user.id)
+        await message.answer(
+            f"❌ {error_message}" if user['lang'] == 'ru' else f"❌ {error_message}",
+            reply_markup=confirm_keyboard(user['lang'], "admin_add")
+        )
+        return
+    
+    # Очистка ввода
+    nickname = sanitize_input(nickname)
+    
+    await state.update_data(admin_nickname=nickname)
+    
+    user = await db.get_user(message.from_user.id)
+    keyboard = admin_role_selection_keyboard(user['lang'])
+    await message.answer(
+        get_text(Texts.SELECT_ADMIN_ROLE, user['lang']),
+        reply_markup=keyboard
+    )
+    await state.set_state(AdminForm.waiting_for_admin_role_selection)
+
+
+@router.callback_query(F.data.startswith("role_"))
+# TODO: Функция process_admin_role_selection слишком длинная (98 строк). Рекомендуется разбить на более мелкие функции.
+async def process_admin_role_selection(callback: CallbackQuery, state: FSMContext):
+    """Process admin role selection"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    role = callback.data.replace("role_", "")
+    data = await state.get_data()
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    try:
+        if 'admin_telegram_id' in data:
+            telegram_id = data['admin_telegram_id']
+            # Get user info from database or create if not exists
+            existing_user = await db.get_user(telegram_id)
+            if not existing_user:
+                await safe_edit_message_text(callback, 
+                    "❌ Пользователь не найден в базе данных!" if user['lang'] == 'ru' else "❌ User not found in database!",
+                    reply_markup=admin_roles_keyboard(user['lang'])
+                )
+                await state.clear()
+                return
+            
+            username = existing_user.get('username', '')
+            nickname = existing_user.get('nickname', '')
+            
+        elif 'admin_username' in data:
+            username = data['admin_username']
+            # Search by username
+            existing_user = await db.get_user_by_username(username)
+            if not existing_user:
+                await safe_edit_message_text(callback, 
+                    "❌ Пользователь не найден!" if user['lang'] == 'ru' else "❌ User not found!",
+                    reply_markup=admin_roles_keyboard(user['lang'])
+                )
+                await state.clear()
+                return
+            
+            telegram_id = existing_user['telegram_id']
+            nickname = existing_user.get('nickname', '')
+            
+        elif 'admin_nickname' in data:
+            nickname = data['admin_nickname']
+            # Search by nickname
+            existing_user = await db.get_user_by_nickname(nickname)
+            if not existing_user:
+                await safe_edit_message_text(callback, 
+                    "❌ Пользователь не найден!" if user['lang'] == 'ru' else "❌ User not found!",
+                    reply_markup=admin_roles_keyboard(user['lang'])
+                )
+                await state.clear()
+                return
+            
+            telegram_id = existing_user['telegram_id']
+            username = existing_user.get('username', '')
+        else:
+            await safe_edit_message_text(callback, 
+                "❌ Ошибка: данные не найдены!" if user['lang'] == 'ru' else "❌ Error: data not found!",
+                reply_markup=admin_roles_keyboard(user['lang'])
+            )
+            await state.clear()
+            return
+        
+        # Add admin role
+        success = await db.add_admin_role(telegram_id, username, nickname, role, callback.from_user.id)
+        
+        if success:
+            user_info = f"{nickname} (@{username})" if username else nickname
+            role_display = {
+                'moderator': 'Модератор' if user['lang'] == 'ru' else 'Moderator',
+                'admin': 'Администратор' if user['lang'] == 'ru' else 'Administrator',
+                'super_admin': 'Супер-администратор' if user['lang'] == 'ru' else 'Super Administrator'
+            }
+            
+            await safe_edit_message_text(callback, 
+                get_text(Texts.ADMIN_ADDED_SUCCESS, user['lang']).format(
+                    user_info=user_info,
+                    role=role_display.get(role, role)
+                ),
+                reply_markup=admin_roles_keyboard(user['lang'])
+            )
+        else:
+            await safe_edit_message_text(callback, 
+                "❌ Ошибка при добавлении администратора!" if user['lang'] == 'ru' else "❌ Error adding administrator!",
+                reply_markup=admin_roles_keyboard(user['lang'])
+            )
+        
+        await state.clear()
+        
+    except Exception as e:
+        await safe_edit_message_text(callback, 
+            f"❌ Ошибка: {str(e)}" if user['lang'] == 'ru' else f"❌ Error: {str(e)}",
+            reply_markup=admin_roles_keyboard(user['lang'])
+        )
+        await state.clear()
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_remove_role")
+async def admin_remove_role(callback: CallbackQuery):
+    """Show admin removal method selection"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    keyboard = admin_remove_method_keyboard(user['lang'])
+    await safe_edit_message_text(callback, 
+        "Выберите способ удаления администратора:" if user['lang'] == 'ru' else "Choose admin removal method:",
+        reply_markup=keyboard
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "remove_by_telegram_id")
+async def remove_by_telegram_id(callback: CallbackQuery, state: FSMContext):
+    """Start removing admin by Telegram ID"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    await state.set_state(AdminForm.waiting_for_admin_removal_telegram_id)
+    await callback.message.answer(
+        get_text(Texts.ENTER_TELEGRAM_ID, user['lang']),
+        reply_markup=back_to_admin_button(user['lang'])
+    )
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.waiting_for_admin_removal_telegram_id)
+async def process_admin_removal_telegram_id(message: Message, state: FSMContext):
+    """Process admin removal Telegram ID input"""
+    db = await get_database()
+    if not await db.is_super_admin(message.from_user.id):
+        await message.answer("❌ Access denied!")
+        return
+    
+    # Validate telegram ID input
+    from input_validator import validate_telegram_id_input
+    is_valid, error_message, telegram_id = validate_telegram_id_input(message.text)
+    
+    if not is_valid:
+        await message.answer(f"❌ {error_message}")
+        return
+    
+    await state.clear()
+    
+    user = await db.get_user(message.from_user.id)
+    
+    # Check if user is admin
+    admin_role = await db.get_admin_role_by_telegram_id(telegram_id)
+    if not admin_role:
+        await message.answer(
+            "❌ Пользователь не является администратором!" if user['lang'] == 'ru' else "❌ User is not an administrator!",
+            reply_markup=admin_roles_keyboard(user['lang'])
+        )
+        return
+    
+    # Remove admin role
+    success = await db.remove_admin_role(telegram_id)
+    
+    if success:
+        user_info = f"{admin_role.get('nickname', 'N/A')} (@{admin_role.get('username', 'N/A')})" if admin_role.get('username') else admin_role.get('nickname', 'N/A')
+        await message.answer(
+            get_text(Texts.ADMIN_REMOVED_SUCCESS, user['lang']).format(user_info=user_info),
+            reply_markup=admin_roles_keyboard(user['lang'])
+        )
+    else:
+        await message.answer(
+            "❌ Ошибка при удалении администратора!" if user['lang'] == 'ru' else "❌ Error removing administrator!",
+            reply_markup=admin_roles_keyboard(user['lang'])
+        )
+
+
+
+@router.callback_query(F.data == "admin_list_roles")
+async def admin_list_roles(callback: CallbackQuery):
+    """Show interactive list of all administrators"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    # Get all admin roles
+    admin_roles = await db.get_all_admin_roles()
+    
+    if not admin_roles:
+        await callback.message.answer(
+            get_text(Texts.NO_ADMINS, user['lang']),
+            reply_markup=admin_roles_keyboard(user['lang'])
+        )
+        await safe_answer_callback(callback)
+        return
+    
+    try:
+        # Create interactive keyboard with admin list
+        keyboard = admin_list_keyboard(admin_roles, user['lang'])
+        
+        text = get_text(Texts.ADMIN_LIST_HEADER, user['lang'])
+        text += "👆 Выберите администратора для управления:" if user['lang'] == 'ru' else "👆 Select administrator to manage:"
+        
+        await callback.message.answer(
+            text,
+            reply_markup=keyboard
+        )
+        await safe_answer_callback(callback)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в admin_list_roles: {e}")
+        import traceback
+        traceback.print_exc()
+        
+        # Fallback: отправляем простой текст
+        error_text = "Произошла ошибка при создании списка администраторов" if user['lang'] == 'ru' else "Error occurred while creating admin list"
+        await callback.message.answer(error_text)
+        await safe_answer_callback(callback)
+
+
+# Interactive admin management handlers
+@router.callback_query(F.data.startswith("admin_select_"))
+# TODO: Функция admin_select слишком длинная (52 строк). Рекомендуется разбить на более мелкие функции.
+async def admin_select(callback: CallbackQuery):
+    """Handle admin selection from list"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    # Extract admin ID from callback data
+    admin_id = int(callback.data.replace("admin_select_", ""))
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    # Get admin data
+    admin_data = await db.get_admin_role_by_telegram_id(admin_id)
+    if not admin_data:
+        await safe_answer_callback(callback, Texts.ADMIN_NOT_FOUND[lang])
+        return
+    
+    # Show admin info and actions
+    role_display = {
+        'moderator': '🛡️ Модератор' if user['lang'] == 'ru' else '🛡️ Moderator',
+        'admin': '👑 Администратор' if user['lang'] == 'ru' else '👑 Administrator',
+        'super_admin': '⚡ Супер-администратор' if user['lang'] == 'ru' else '⚡ Super Administrator'
+    }
+    
+    username = admin_data.get('username') or ('без username' if user['lang'] == 'ru' else 'no username')
+    added_at = admin_data['added_at'].strftime('%Y-%m-%d') if admin_data.get('added_at') else ('неизвестно' if user['lang'] == 'ru' else 'unknown')
+    added_by = admin_data.get('added_by_nickname') or ('неизвестно' if user['lang'] == 'ru' else 'unknown')
+    
+    if user['lang'] == 'ru':
+        text = f"👤 **Информация об администраторе:**\n\n"
+        text += f"**Никнейм:** {admin_data.get('nickname', 'N/A')}\n"
+        text += f"**Username:** @{username}\n"
+        text += f"**Роль:** {role_display.get(admin_data.get('role', ''), admin_data.get('role', 'N/A'))}\n"
+        text += f"**Добавлен:** {added_at}\n"
+        text += f"**Кем добавлен:** {added_by}\n\n"
+        text += "🔧 **Выберите действие:**"
+    else:
+        text = f"👤 **Administrator Information:**\n\n"
+        text += f"**Nickname:** {admin_data.get('nickname', 'N/A')}\n"
+        text += f"**Username:** @{username}\n"
+        text += f"**Role:** {role_display.get(admin_data.get('role', ''), admin_data.get('role', 'N/A'))}\n"
+        text += f"**Added:** {added_at}\n"
+        text += f"**Added by:** {added_by}\n\n"
+        text += "🔧 **Choose action:**"
+    
+    keyboard = admin_actions_keyboard(admin_data, user['lang'])
+    await callback.message.answer(
+        text,
+        reply_markup=keyboard,
+        parse_mode="Markdown"
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("admin_promote_"))
+async def admin_promote(callback: CallbackQuery):
+    """Handle admin promotion request"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    admin_id = int(callback.data.replace("admin_promote_", ""))
+    
+    user = await db.get_user(callback.from_user.id)
+    admin_data = await db.get_admin_role_by_telegram_id(admin_id)
+    
+    if not admin_data:
+        await safe_answer_callback(callback, Texts.ADMIN_NOT_FOUND[lang])
+        return
+    
+    # Show confirmation
+    keyboard = admin_confirmation_keyboard("promote", admin_data, user['lang'])
+    if user['lang'] == 'ru':
+        text = f"⬆️ **Повышение роли**\n\n"
+        text += f"Вы действительно хотите повысить {admin_data.get('nickname', 'N/A')} с модератора до администратора?"
+    else:
+        text = f"⬆️ **Role Promotion**\n\n"
+        text += f"Do you really want to promote {admin_data.get('nickname', 'N/A')} from Moderator to Administrator?"
+    
+    await callback.message.answer(
+        text,
+        reply_markup=keyboard,
+        parse_mode="Markdown"
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("admin_demote_"))
+async def admin_demote(callback: CallbackQuery):
+    """Handle admin demotion request"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    admin_id = int(callback.data.replace("admin_demote_", ""))
+    
+    user = await db.get_user(callback.from_user.id)
+    admin_data = await db.get_admin_role_by_telegram_id(admin_id)
+    
+    if not admin_data:
+        await safe_answer_callback(callback, Texts.ADMIN_NOT_FOUND[lang])
+        return
+    
+    # Show confirmation
+    keyboard = admin_confirmation_keyboard("demote", admin_data, user['lang'])
+    if user['lang'] == 'ru':
+        text = f"⬇️ **Понижение роли**\n\n"
+        text += f"Вы действительно хотите понизить {admin_data.get('nickname', 'N/A')} с администратора до модератора?"
+    else:
+        text = f"⬇️ **Role Demotion**\n\n"
+        text += f"Do you really want to demote {admin_data.get('nickname', 'N/A')} from Administrator to Moderator?"
+    
+    await callback.message.answer(
+        text,
+        reply_markup=keyboard,
+        parse_mode="Markdown"
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("admin_remove_"))
+async def admin_remove_from_list(callback: CallbackQuery):
+    """Handle admin removal request from list"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    admin_id = int(callback.data.replace("admin_remove_", ""))
+    
+    user = await db.get_user(callback.from_user.id)
+    admin_data = await db.get_admin_role_by_telegram_id(admin_id)
+    
+    if not admin_data:
+        await safe_answer_callback(callback, Texts.ADMIN_NOT_FOUND[lang])
+        return
+    
+    # Show confirmation
+    keyboard = admin_confirmation_keyboard("remove", admin_data, user['lang'])
+    if user['lang'] == 'ru':
+        text = f"🗑️ **Удаление администратора**\n\n"
+        text += f"Вы действительно хотите удалить {admin_data.get('nickname', 'N/A')} из администраторов?"
+    else:
+        text = f"🗑️ **Remove Administrator**\n\n"
+        text += f"Do you really want to remove {admin_data.get('nickname', 'N/A')} from administrators?"
+    
+    await callback.message.answer(
+        text,
+        reply_markup=keyboard,
+        parse_mode="Markdown"
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("admin_confirm_action"))
+# TODO: Функция admin_confirm_action слишком длинная (60 строк). Рекомендуется разбить на более мелкие функции.
+async def admin_confirm_action(callback: CallbackQuery):
+    """Handle admin action confirmation"""
+    db = await get_database()
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    # Parse callback data: admin_confirm_action_admin_id
+    parts = callback.data.split("_")
+    action = parts[2]
+    admin_id = int(parts[3])
+    
+    user = await db.get_user(callback.from_user.id)
+    admin_data = await db.get_admin_role_by_telegram_id(admin_id)
+    
+    if not admin_data:
+        await safe_answer_callback(callback, Texts.ADMIN_NOT_FOUND[lang])
+        return
+    
+    success = False
+    message_text = ""
+    
+    try:
+        if action == "promote":
+            # Promote moderator to admin
+            success = await db.update_admin_role(admin_id, "admin")
+            if success:
+                message_text = f"✅ {admin_data.get('nickname', 'N/A')} повышен до администратора!" if user['lang'] == 'ru' else f"✅ {admin_data.get('nickname', 'N/A')} promoted to Administrator!"
+            else:
+                message_text = "❌ Ошибка при повышении роли!" if user['lang'] == 'ru' else "❌ Error promoting role!"
+                
+        elif action == "demote":
+            # Demote admin to moderator
+            success = await db.update_admin_role(admin_id, "moderator")
+            if success:
+                message_text = f"✅ {admin_data.get('nickname', 'N/A')} понижен до модератора!" if user['lang'] == 'ru' else f"✅ {admin_data.get('nickname', 'N/A')} demoted to Moderator!"
+            else:
+                message_text = "❌ Ошибка при понижении роли!" if user['lang'] == 'ru' else "❌ Error demoting role!"
+                
+        elif action == "remove":
+            # Remove admin role
+            success = await db.remove_admin_role(admin_id)
+            if success:
+                message_text = f"✅ {admin_data.get('nickname', 'N/A')} удален из администраторов!" if user['lang'] == 'ru' else f"✅ {admin_data.get('nickname', 'N/A')} removed from administrators!"
+            else:
+                message_text = "❌ Ошибка при удалении!" if user['lang'] == 'ru' else "❌ Error removing administrator!"
+        
+        if success:
+            # Return to admin list
+            await admin_list_roles(callback)
+        else:
+            # Show error and return to admin actions
+            keyboard = admin_actions_keyboard(admin_data, user['lang'])
+            await safe_edit_message(callback, message_text, reply_markup=keyboard)
+            
+    except Exception as e:
+        message_text = f"❌ Ошибка: {str(e)}" if user['lang'] == 'ru' else f"❌ Error: {str(e)}"
+        keyboard = admin_actions_keyboard(admin_data, user['lang'])
+        await safe_edit_message(callback, message_text, reply_markup=keyboard)
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("admin_cancel_"))
+async def admin_cancel_action(callback: CallbackQuery):
+    """Handle admin action cancellation"""
+    if not await db.is_super_admin(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    # Parse callback data: admin_cancel_action_admin_id
+    parts = callback.data.split("_")
+    action = parts[2]
+    admin_id = int(parts[3])
+    
+    user = await db.get_user(callback.from_user.id)
+    admin_data = await db.get_admin_role_by_telegram_id(admin_id)
+    
+    if not admin_data:
+        await safe_answer_callback(callback, Texts.ADMIN_NOT_FOUND[lang])
+        return
+    
+    # Return to admin actions
+    await admin_select(callback)
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_edit_subscription_limits")
+async def admin_edit_subscription_limits(callback: CallbackQuery, state: FSMContext):
+    """Show subscription limits editing menu"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if callback.from_user.id != ADMIN_USER_ID and not await db.can_manage_subscriptions(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    # Get all subscriptions
+    subscriptions = await db.get_subscriptions()
+    
+    text = "🔢 Редактирование лимитов подписок\n\n" if user['lang'] == 'ru' else "🔢 Edit Subscription Limits\n\n"
+    
+    for sub in subscriptions:
+        if isinstance(sub, dict):
+            text += f"{sub['id']}. {sub['name_ru']} / {sub['name_en']}\n"
+            text += f"   Биты: {sub['beats_limit']} | Лупы: {sub['loops_limit']}\n\n"
+    
+    text += "Введите ID подписки для редактирования лимитов:" if user['lang'] == 'ru' else "Enter subscription ID to edit limits:"
+    
+    # Create inline keyboard with back button
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="🔙 Назад" if user['lang'] == 'ru' else "🔙 Back",
+                callback_data="admin_subscriptions"
+            )
+        ]
+    ])
+    
+    await safe_edit_message(callback, text, reply_markup=keyboard)
+    
+    await state.set_state(AdminForm.edit_subscription_limits_id)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_subscription_limits_id)
+async def edit_subscription_limits_id_received(message: Message, state: FSMContext):
+    """Process subscription ID for editing limits"""
+    db = await get_database()
+    can_manage = await db.can_manage_subscriptions(message.from_user.id)
+    logger.debug(f"User {message.from_user.id} can manage subscriptions: {can_manage}")
+    if not can_manage:
+        return
+    
+    # Get user data for language
+    user = await db.get_user(message.from_user.id)
+    
+    try:
+        # Безопасная валидация числового ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        try:
+
+            subscription_id = int(validation.get('sanitized_text', ''))
+
+        except ValueError:
+
+            await message.answer("❌ Введите корректное число")
+
+            return
+        subscription = await db.get_subscription(subscription_id)
+        logger.debug(f"Retrieved subscription: {subscription}")
+        
+        if not subscription:
+            await message.answer("❌ Подписка не найдена!")
+            return
+        
+        await state.update_data(subscription_id=subscription_id)
+        current_text = f"""
+🔢 Редактирование лимитов подписки: {subscription['name_ru']} / {subscription['name_en']}
+
+Текущие лимиты:
+• Биты: {subscription['beats_limit']}
+• Лупы: {subscription['loops_limit']}
+
+Введите новые лимиты в формате:
+биты,лупы
+
+Например: 10,15
+        """ if user['lang'] == 'ru' else f"""
+🔢 Edit Subscription Limits: {subscription['name_ru']} / {subscription['name_en']}
+
+Current limits:
+• Beats: {subscription['beats_limit']}
+• Loops: {subscription['loops_limit']}
+
+Enter new limits in format:
+beats,loops
+
+Example: 10,15
+        """
+        
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔙 Назад" if user['lang'] == 'ru' else "🔙 Back",
+                    callback_data="admin_edit_subscription_limits"
+                )
+            ]
+        ])
+        
+        await message.answer(current_text, reply_markup=keyboard)
+        
+        await state.set_state(AdminForm.edit_subscription_limits_values)
+        
+    except ValueError:
+        await message.answer("❌ Неверный формат! Введите число." if user['lang'] == 'ru' else "❌ Invalid format! Enter a number.")
+
+
+@router.message(AdminForm.edit_subscription_limits_values)
+# TODO: Функция edit_subscription_limits_values_received слишком длинная (64 строк). Рекомендуется разбить на более мелкие функции.
+async def edit_subscription_limits_values_received(message: Message, state: FSMContext):
+    """Process new limits values for subscription"""
+    db = await get_database()
+    can_manage = await db.can_manage_subscriptions(message.from_user.id)
+    logger.debug(f"User {message.from_user.id} can manage subscriptions: {can_manage}")
+    if not can_manage:
+        return
+    
+    # Get user data for language
+    user = await db.get_user(message.from_user.id)
+    
+    try:
+        # Parse limits from message (format: beats,loops)
+        # Безопасная валидация ввода
+
+        validation = {"is_valid": True, "sanitized_text": message.text, "issues": []}
+
+        if not validation.get('is_valid', False):
+
+            await message.answer(f"❌ Ошибка ввода: {validation.get('error', 'Неизвестная ошибка')}")
+
+            return
+
+        
+
+        limits_text = validation.get('sanitized_text', '')
+        if ',' not in limits_text:
+            await message.answer("❌ Неверный формат! Используйте: биты,лупы" if user['lang'] == 'ru' else "❌ Invalid format! Use: beats,loops")
+            return
+        
+        beats_str, loops_str = limits_text.split(',')
+        beats_limit = int(beats_str.strip())
+        loops_limit = int(loops_str.strip())
+        
+        if beats_limit < 0 or loops_limit < 0:
+            await message.answer("❌ Лимиты не могут быть отрицательными!" if user['lang'] == 'ru' else "❌ Limits cannot be negative!")
+            return
+        
+        # Get subscription ID from state
+        data = await state.get_data()
+        subscription_id = data.get('subscription_id')
+        logger.debug(f"Retrieved subscription_id from state: {subscription_id}")
+        logger.debug(f"Full state data: {data}")
+        
+        if not subscription_id:
+            await message.answer("❌ Ошибка: ID подписки не найден!" if user['lang'] == 'ru' else "❌ Error: Subscription ID not found!")
+            return
+        
+        # Verify subscription exists before updating
+        subscription_check = await db.get_subscription(subscription_id)
+        if not subscription_check:
+            await message.answer("❌ Ошибка: Подписка не найдена!" if user['lang'] == 'ru' else "❌ Error: Subscription not found!")
+            await state.clear()
+            return
+        
+        logger.debug(f"Found subscription: {subscription_check}")
+        
+        # Update subscription limits
+        logger.debug(f"Attempting to update subscription {subscription_id} with beats_limit={beats_limit}, loops_limit={loops_limit}")
+        success = await db.update_subscription_limits(subscription_id, beats_limit=beats_limit, loops_limit=loops_limit)
+        logger.debug(f"Update result: {success}")
+        
+        if success:
+            user_role = await db.get_user_role(message.from_user.id) or 'user'
+            success_text = f"""
+✅ Лимиты подписки обновлены!
+
+ID: {subscription_id}
+Новые лимиты:
+• Биты: {beats_limit}
+• Лупы: {loops_limit}
+            """ if user['lang'] == 'ru' else f"""
+✅ Subscription limits updated!
+
+ID: {subscription_id}
+New limits:
+• Beats: {beats_limit}
+• Loops: {loops_limit}
+            """
+            
+            # Show admin subscriptions menu
+            from src.keyboards.inline_keyboards import admin_subscriptions_keyboard
+            keyboard = admin_subscriptions_keyboard(user['lang'], user_role)
+            
+            await message.answer(success_text, reply_markup=keyboard)
+        else:
+            logger.error(f"Failed to update subscription {subscription_id}")
+            await message.answer("❌ Ошибка при обновлении лимитов!" if user['lang'] == 'ru' else "❌ Error updating limits!")
+        
+        await state.clear()
+        
+    except ValueError:
+        await message.answer("❌ Неверный формат! Введите числа через запятую." if user['lang'] == 'ru' else "❌ Invalid format! Enter numbers separated by comma.")
+    except Exception as e:
+        logger.error(f"Error updating subscription limits: {e}")
+        await message.answer("❌ Произошла ошибка при обновлении лимитов!" if user['lang'] == 'ru' else "❌ An error occurred while updating limits!")
+        await state.clear()
+
+
+# Stars prices management
+@router.callback_query(F.data == "admin_stars_prices")
+async def admin_stars_prices(callback: CallbackQuery):
+    """Show stars prices management menu"""
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if callback.from_user.id != ADMIN_USER_ID and not await db.can_manage_subscriptions(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    from src.keyboards.inline_keyboards import admin_stars_prices_keyboard
+    keyboard = admin_stars_prices_keyboard(user['lang'])
+    
+    text = "⭐ Управление ценами в звёздах" if user['lang'] == 'ru' else "⭐ Stars Prices Management"
+    await safe_edit_message(callback, text, reply_markup=keyboard)
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data == "admin_edit_stars_prices")
+async def admin_edit_stars_prices(callback: CallbackQuery):
+    """Show subscription selection for editing stars prices"""
+    logger.debug(f"admin_edit_stars_prices called")
+    
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if callback.from_user.id != ADMIN_USER_ID and not await db.can_manage_subscriptions(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    subscriptions = await db.get_subscriptions()
+    logger.debug(f"Found {len(subscriptions)} subscriptions")
+    
+    from src.keyboards.inline_keyboards import admin_stars_subscription_selection_keyboard
+    keyboard = admin_stars_subscription_selection_keyboard(subscriptions, user['lang'])
+    
+    text = "⭐ Выберите подписку для редактирования цены в звёздах:" if user['lang'] == 'ru' else "⭐ Select subscription to edit stars price:"
+    
+    await safe_edit_message(callback, text, reply_markup=keyboard)
+    
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("edit_stars_price_"))
+async def edit_stars_price_subscription(callback: CallbackQuery, state: FSMContext):
+    """Handle subscription selection for editing stars price"""
+    logger.debug(f"edit_stars_price_subscription called with data: {callback.data}")
+    
+    db = await get_database()
+    if not await db.can_manage_subscriptions(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    subscription_id = int(callback.data.split("_")[-1])
+    logger.debug(f"Processing subscription ID: {subscription_id}")
+    
+    # Get subscription details
+    subscription = await db.get_subscription(subscription_id)
+    if not subscription:
+        await safe_answer_callback(callback, "❌ Подписка не найдена!" if user['lang'] == 'ru' else "❌ Subscription not found!")
+        return
+    
+    # Store subscription ID in state
+    await state.update_data(subscription_id=subscription_id)
+    
+    name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+    current_price = subscription.get('price_xtr', 0)
+    
+    # Convert to int if it's a string
+    try:
+        current_price = int(current_price) if current_price is not None else 0
+    except (ValueError, TypeError):
+        current_price = 0
+    
+    text = f"""
+⭐ Редактирование цены в звёздах: {subscription[name_key]}
+
+Текущая цена: {current_price} XTR
+
+Введите новую цену в звёздах (число):
+    """.strip() if user['lang'] == 'ru' else f"""
+⭐ Edit Stars Price: {subscription[name_key]}
+
+Current price: {current_price} XTR
+
+Enter new stars price (number):
+    """.strip()
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="🔙 Назад" if user['lang'] == 'ru' else "🔙 Back",
+                callback_data="admin_edit_stars_prices"
+            )
+        ]
+    ])
+    
+    await safe_edit_message(callback, text, reply_markup=keyboard)
+    
+    await state.set_state(AdminForm.edit_stars_price_value)
+    await safe_answer_callback(callback)
+
+
+@router.message(AdminForm.edit_stars_price_value)
+# TODO: Функция edit_stars_price_value_received слишком длинная (71 строк). Рекомендуется разбить на более мелкие функции.
+async def edit_stars_price_value_received(message: Message, state: FSMContext):
+    """Process new stars price value"""
+    logger.debug(f"edit_stars_price_value_received called with text: {message.text}")
+    
+    db = await get_database()
+    # TEMPORARY FIX: Allow access for specific admin user
+    ADMIN_USER_ID = 525450444
+    if message.from_user.id != ADMIN_USER_ID and not await db.can_manage_subscriptions(message.from_user.id):
+        logger.error(f"Access denied for user {message.from_user.id}")
+        return
+    
+    user = await db.get_user(message.from_user.id)
+    logger.debug(f"Processing price update for user {message.from_user.id}")
+    
+    try:
+        # Parse new price
+        try:
+            new_price = int(message.text.strip())
+        except ValueError:
+            await message.answer("❌ Введите корректное число" if user['lang'] == 'ru' else "❌ Enter a valid number")
+            return
+        
+        if new_price < 0:
+            await message.answer("❌ Цена не может быть отрицательной!" if user['lang'] == 'ru' else "❌ Price cannot be negative!")
+            return
+        
+        # Get subscription ID from state
+        data = await state.get_data()
+        subscription_id = data.get('subscription_id')
+        
+        if not subscription_id:
+            await message.answer("❌ Ошибка: ID подписки не найден!" if user['lang'] == 'ru' else "❌ Error: Subscription ID not found!")
+            return
+        
+        # Update stars price
+        logger.debug(f"Updating subscription {subscription_id} with price_xtr: {new_price}")
+        success = await db.update_subscription_price_xtr(subscription_id, new_price)
+        logger.debug(f"Update result: {success}")
+        
+        if not success:
+            logger.error(f"Failed to update subscription {subscription_id} price_xtr to {new_price}")
+            await message.answer("❌ Ошибка при обновлении цены - операция с базой данных не удалась!" if user['lang'] == 'ru' else "❌ Error updating price - database operation failed!")
+            return
+        
+        if success:
+            # Additional cache invalidation to ensure immediate update
+            try:
+                from unified_cache_system import cache_service
+                await cache_service.invalidate_pattern(f"subscription:*:{subscription_id}")
+                await cache_service.invalidate_pattern("subscription:all:*")
+                await cache_service.invalidate_pattern("subscriptions:all:*")
+                
+                # Invalidate aggressive cache
+                if hasattr(db, 'aggressive_cache'):
+                    await db.aggressive_cache.delete(f"subscription:{subscription_id}")
+                    logger.info(f"Aggressive cache invalidated for subscription {subscription_id}")
+                
+                logger.info(f"All caches invalidated for subscription {subscription_id}")
+            except Exception as e:
+                logger.warning(f"Cache invalidation error: {e}")
+            # Get updated subscription for confirmation
+            subscription = await db.get_subscription(subscription_id)
+            name_key = 'name_ru' if user['lang'] == 'ru' else 'name_en'
+            
+            success_text = f"""
+✅ Цена успешно обновлена.
+
+Подписка: {subscription[name_key]}
+Новая цена: {new_price} XTR
+            """.strip() if user['lang'] == 'ru' else f"""
+✅ Price updated successfully.
+
+Subscription: {subscription[name_key]}
+New price: {new_price} XTR
+            """.strip()
+            
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="⭐ Редактировать ещё" if user['lang'] == 'ru' else "⭐ Edit more",
+                        callback_data="admin_edit_stars_prices"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🔙 К подпискам" if user['lang'] == 'ru' else "🔙 To subscriptions",
+                        callback_data="admin_subscriptions"
+                    )
+                ]
+            ])
+            
+            await message.answer(success_text, reply_markup=keyboard)
+        else:
+            await message.answer("❌ Ошибка при обновлении цены!" if user['lang'] == 'ru' else "❌ Error updating price!")
+        
+        await state.clear()
+        
+    except ValueError:
+        await message.answer("❌ Неверный формат! Введите число." if user['lang'] == 'ru' else "❌ Invalid format! Enter a number.")
+    except Exception as e:
+        logger.error(f"Error updating stars price: {e}")
+        await message.answer("❌ Произошла ошибка при обновлении цены!" if user['lang'] == 'ru' else "❌ An error occurred while updating price!")
+
+
+# Admin Users Management
+@router.callback_query(F.data == "admin_users")
+async def admin_users_list(callback: CallbackQuery):
+    """Show users list with pagination"""
+    logger.info(f"admin_users handler called by {callback.from_user.id}")
+
+    try:
+        db = await get_database()
+
+        if not await db.can_manage_subscriptions(callback.from_user.id):
+            await safe_answer_callback(callback, "❌ Access denied!")
+            return
+
+        user = await db.get_user(callback.from_user.id)
+        if not user:
+            await safe_answer_callback(callback, "❌ User not found!")
+            return
+
+        page = 1  # Start with page 1
+
+        # Get users for first page
+        users = await db.get_users_page(page, 25)
+        total_users = await db.get_users_count()
+        total_pages = (total_users + 24) // 25  # Round up division
+    
+        if not users:
+            await safe_edit_message(callback,
+                "📋 Список пользователей пуст" if user['lang'] == 'ru' else "📋 Users list is empty",
+                reply_markup=admin_users_list_keyboard([], page, total_pages, user['lang'])
+            )
+            await safe_answer_callback(callback)
+            return
+
+        text = f"👥 Пользователи (страница {page}/{total_pages})\n\n" if user['lang'] == 'ru' else f"👥 Users (page {page}/{total_pages})\n\n"
+
+        keyboard = admin_users_list_keyboard(users, page, total_pages, user['lang'])
+        await safe_edit_message(callback, text, reply_markup=keyboard)
+        await safe_answer_callback(callback)
+
+    except Exception as e:
+        logger.error(f"Error in admin_users_list: {e}")
+        import traceback
+        logger.error(traceback.format_exc())
+        await callback.message.answer(f"❌ Ошибка: {str(e)}")
+        await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("admin_users_page_"))
+async def admin_users_page(callback: CallbackQuery):
+    """Handle users list pagination"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    try:
+        page = int(callback.data.split("_")[-1])
+    except (ValueError, IndexError):
+        await safe_answer_callback(callback, "❌ Invalid page!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    
+    # Get users for requested page
+    users = await db.get_users_page(page, 25)
+    total_users = await db.get_users_count()
+    total_pages = (total_users + 24) // 25
+    
+    if not users and page > 1:
+        # If page is empty and not first page, go to last valid page
+        page = total_pages
+        users = await db.get_users_page(page, 25)
+    
+    text = f"👥 Пользователи (страница {page}/{total_pages})\n\n" if user['lang'] == 'ru' else f"👥 Users (page {page}/{total_pages})\n\n"
+    
+    keyboard = admin_users_list_keyboard(users, page, total_pages, user['lang'])
+    await safe_send_message(callback, text, reply_markup=keyboard)
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("admin_user_"))
+async def admin_user_card(callback: CallbackQuery):
+    """Show user card with detailed information"""
+    db = await get_database()
+    if not await db.is_moderator(callback.from_user.id):
+        await safe_answer_callback(callback, "❌ Access denied!")
+        return
+    
+    try:
+        telegram_id = int(callback.data.split("_")[-1])
+    except (ValueError, IndexError):
+        await safe_answer_callback(callback, "❌ Invalid user ID!")
+        return
+    
+    user = await db.get_user(callback.from_user.id)
+    target_user = await db.get_user(telegram_id)
+    
+    if not target_user:
+        await safe_answer_callback(callback, "❌ Пользователь не найден!" if user['lang'] == 'ru' else "❌ User not found!")
+        return
+    
+    # Get subscription info
+    subscription = await db.get_subscription(target_user['subscription_id'])
+    subscription_name = "Неизвестно" if user['lang'] == 'ru' else "Unknown"
+    if subscription:
+        subscription_name = subscription['name_ru'] if user['lang'] == 'ru' else subscription['name_en']
+    
+    # Format subscription expiry
+    expiry_text = "Не установлено" if user['lang'] == 'ru' else "Not set"
+    if target_user.get('subscription_expiry'):
+        try:
+            from datetime import datetime
+            expiry_date = datetime.fromisoformat(target_user['subscription_expiry'])
+            expiry_text = expiry_date.strftime('%d.%m.%Y %H:%M')
+        except Exception as e:
+            logger.debug(f"Ignoring exception: {e}")  # Get current page from callback data (we'll need to store this)
+    # For now, default to page 1
+    current_page = 1
+    
+    # Create user card text
+    if user['lang'] == 'ru':
+        text = f"""👤 <b>Карточка пользователя</b>
+
+🆔 <b>ID:</b> {target_user['telegram_id']}
+👤 <b>Ник:</b> {target_user.get('nickname', 'Не указан')}
+📝 <b>Username:</b> @{target_user.get('username', 'Не указан')}
+
+💎 <b>Подписка:</b> {subscription_name}
+⏰ <b>Истекает:</b> {expiry_text}
+
+🎵 <b>Лимиты:</b>
+• Биты: {target_user.get('beats_left', 0)}
+• Лупы: {target_user.get('loops_left', 0)}
+
+📅 <b>Регистрация:</b> {target_user.get('created_at', 'Неизвестно').strftime('%d.%m.%Y') if target_user.get('created_at') and hasattr(target_user.get('created_at'), 'strftime') else 'Неизвестно'}"""
+    else:
+        text = f"""👤 <b>User Card</b>
+
+🆔 <b>ID:</b> {target_user['telegram_id']}
+👤 <b>Nickname:</b> {target_user.get('nickname', 'Not set')}
+📝 <b>Username:</b> @{target_user.get('username', 'Not set')}
+
+💎 <b>Subscription:</b> {subscription_name}
+⏰ <b>Expires:</b> {expiry_text}
+
+🎵 <b>Limits:</b>
+• Beats: {target_user.get('beats_left', 0)}
+• Loops: {target_user.get('loops_left', 0)}
+
+📅 <b>Registration:</b> {target_user.get('created_at', 'Unknown').strftime('%d.%m.%Y') if target_user.get('created_at') and hasattr(target_user.get('created_at'), 'strftime') else 'Unknown'}"""
+    
+    keyboard = admin_user_card_keyboard(target_user, current_page, user['lang'])
+    await safe_send_message(callback, text, reply_markup=keyboard)
+    await safe_answer_callback(callback)

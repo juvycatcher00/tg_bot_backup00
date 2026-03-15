@@ -1,0 +1,46 @@
+[Unit]
+Description=Telegram Bot Service
+Documentation=https://github.com/your-repo/telegram-bot
+After=network.target postgresql.service redis.service
+Wants=postgresql.service redis.service
+
+[Service]
+Type=simple
+User=botuser
+Group=botuser
+WorkingDirectory=/opt/telegram_bot
+
+# Environment
+Environment="PATH=/opt/telegram_bot/venv/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=/opt/telegram_bot/.env
+
+# Start command
+ExecStart=/opt/telegram_bot/venv/bin/python main.py
+
+# Restart policy
+Restart=always
+RestartSec=10
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+# Logging
+StandardOutput=append:/var/log/telegram_bot/bot.log
+StandardError=append:/var/log/telegram_bot/error.log
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/telegram_bot/logs /var/log/telegram_bot
+
+# Resource limits
+MemoryMax=2G
+CPUQuota=80%
+
+# Watchdog (optional)
+WatchdogSec=300
+NotifyAccess=main
+
+[Install]
+WantedBy=multi-user.target

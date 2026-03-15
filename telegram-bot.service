@@ -1,0 +1,31 @@
+[Unit]
+Description=Telegram Bot Service
+After=network.target postgresql.service redis.service
+
+[Service]
+Type=simple
+User=botuser
+WorkingDirectory=/home/botuser/main_bot
+Environment="PATH=/home/botuser/main_bot/venv/bin"
+ExecStart=/home/botuser/main_bot/venv/bin/python main.py
+Restart=always
+RestartSec=10
+
+# Limits
+LimitNOFILE=65535
+LimitNPROC=4096
+
+# Security
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/home/botuser/main_bot
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=telegram-bot
+
+[Install]
+WantedBy=multi-user.target

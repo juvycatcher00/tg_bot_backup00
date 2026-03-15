@@ -1,0 +1,55 @@
+{
+  "database_pool": {
+    "pool_size": {
+      "min": 10,
+      "max": 50
+    },
+    "concurrent_queries": {
+      "total_queries": 100,
+      "total_time": 0.039,
+      "avg_query_time": 0.015,
+      "queries_per_second": 2582.86
+    },
+    "connection_time": {
+      "seconds": 1.053
+    },
+    "performance": {
+      "stress_queries": 500,
+      "stress_time": 0.018,
+      "stress_qps": 27797.83,
+      "estimated_concurrent_users": 333574
+    },
+    "status": "\u2705 PASSED"
+  },
+  "cache_warmup": {
+    "warmup_time": {},
+    "items_cached": {},
+    "memory_usage": {},
+    "hit_rate": {},
+    "status": "\u274c FAILED: parameter \"shared_buffers\" cannot be changed without restarting the server"
+  },
+  "rate_limits": {
+    "message_limit": {
+      "per_minute": 200
+    },
+    "callback_limit": {
+      "per_minute": 240
+    },
+    "throughput": {
+      "messages_sent": 14,
+      "messages_blocked": 236,
+      "success_rate": 5.6,
+      "actual_rpm": 14,
+      "callbacks_allowed": 14
+    },
+    "multiplier": {
+      "value": 2.0
+    },
+    "status": "\u26a0\ufe0f NEEDS ADJUSTMENT"
+  },
+  "overall": {
+    "total_time": 1.117,
+    "status": "\u26a0\ufe0f SOME TESTS NEED ATTENTION",
+    "timestamp": "2025-09-23T18:43:22.094444"
+  }
+}

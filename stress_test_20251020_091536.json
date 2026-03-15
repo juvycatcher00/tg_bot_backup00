@@ -1,0 +1,124 @@
+{
+  "start_time": "2025-10-20T09:14:58.633059",
+  "tests": [
+    {
+      "test": "database_read",
+      "total_operations": 50,
+      "successful": 50,
+      "failed": 0,
+      "success_rate": "100.0%",
+      "duration_sec": 0.16,
+      "ops_per_second": 310.29
+    },
+    {
+      "test": "database_write",
+      "total_operations": 50,
+      "successful": 0,
+      "failed": 50,
+      "success_rate": "0.0%",
+      "duration_sec": 0.14,
+      "ops_per_second": 363.89
+    },
+    {
+      "test": "database_mixed",
+      "total_operations": 100,
+      "successful": 50,
+      "failed": 50,
+      "success_rate": "50.0%",
+      "duration_sec": 0.18,
+      "ops_per_second": 566.89
+    },
+    {
+      "test": "redis_operations",
+      "error": "'Pipeline' object has no attribute '_command_stack'"
+    },
+    {
+      "test": "concurrent_users",
+      "num_users": 50,
+      "total_operations": 249,
+      "successful": -2,
+      "failed": 251,
+      "success_rate": "-0.8%",
+      "duration_sec": 0.83,
+      "ops_per_second": 298.38
+    },
+    {
+      "test": "concurrent_users",
+      "num_users": 100,
+      "total_operations": 486,
+      "successful": -28,
+      "failed": 514,
+      "success_rate": "-5.8%",
+      "duration_sec": 0.98,
+      "ops_per_second": 496.23
+    },
+    {
+      "test": "peak_load",
+      "duration_sec": 20.05,
+      "total_operations": 70400,
+      "successful": 60625,
+      "failed": 9775,
+      "success_rate": "86.1%",
+      "ops_per_second": 3512.02
+    }
+  ],
+  "system_metrics": [
+    {
+      "phase": "start",
+      "timestamp": "2025-10-20T09:14:58.633366",
+      "cpu_percent": 0.0,
+      "memory_percent": 8.1,
+      "memory_available_mb": 7297.40625
+    },
+    {
+      "phase": "after_db_read_small",
+      "timestamp": "2025-10-20T09:14:58.990330",
+      "cpu_percent": 4.9,
+      "memory_percent": 8.4,
+      "memory_available_mb": 7272.0625
+    },
+    {
+      "phase": "after_db_write_small",
+      "timestamp": "2025-10-20T09:15:01.339552",
+      "cpu_percent": 2.5,
+      "memory_percent": 8.4,
+      "memory_available_mb": 7268.44140625
+    },
+    {
+      "phase": "after_db_mixed_medium",
+      "timestamp": "2025-10-20T09:15:03.717116",
+      "cpu_percent": 2.5,
+      "memory_percent": 8.5,
+      "memory_available_mb": 7266.48046875
+    },
+    {
+      "phase": "after_redis_medium",
+      "timestamp": "2025-10-20T09:15:05.844034",
+      "cpu_percent": 0.0,
+      "memory_percent": 8.4,
+      "memory_available_mb": 7266.63671875
+    },
+    {
+      "phase": "after_concurrent_50",
+      "timestamp": "2025-10-20T09:15:08.886763",
+      "cpu_percent": 2.5,
+      "memory_percent": 8.5,
+      "memory_available_mb": 7262.671875
+    },
+    {
+      "phase": "after_concurrent_100",
+      "timestamp": "2025-10-20T09:15:12.118088",
+      "cpu_percent": 0.0,
+      "memory_percent": 8.6,
+      "memory_available_mb": 7256.59375
+    },
+    {
+      "phase": "after_peak_load_20s",
+      "timestamp": "2025-10-20T09:15:34.623808",
+      "cpu_percent": 0.0,
+      "memory_percent": 8.8,
+      "memory_available_mb": 7238.9296875
+    }
+  ],
+  "end_time": "2025-10-20T09:15:36.727023"
+}

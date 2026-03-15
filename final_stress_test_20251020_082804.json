@@ -1,0 +1,214 @@
+{
+  "timestamp": "2025-10-20T08:26:36.543374",
+  "system_info": {
+    "cpu_count": 1,
+    "total_memory_gb": 1.9178085327148438,
+    "available_memory_gb": 1.1106071472167969
+  },
+  "tests": [
+    {
+      "name": "maximum_concurrent_users",
+      "results": [
+        {
+          "users": 10,
+          "total_ops": 50,
+          "successful": 50,
+          "failed": 0,
+          "success_rate": 100.0,
+          "duration_sec": 0.23,
+          "ops_per_sec": 220.36,
+          "cpu_percent": 0.0,
+          "memory_percent": 42.2
+        },
+        {
+          "users": 25,
+          "total_ops": 125,
+          "successful": 125,
+          "failed": 0,
+          "success_rate": 100.0,
+          "duration_sec": 0.24,
+          "ops_per_sec": 519.8,
+          "cpu_percent": 2.0,
+          "memory_percent": 43.0
+        },
+        {
+          "users": 50,
+          "total_ops": 250,
+          "successful": 250,
+          "failed": 0,
+          "success_rate": 100.0,
+          "duration_sec": 0.39,
+          "ops_per_sec": 642.31,
+          "cpu_percent": 0.0,
+          "memory_percent": 45.2
+        },
+        {
+          "users": 100,
+          "total_ops": 500,
+          "successful": 500,
+          "failed": 0,
+          "success_rate": 100.0,
+          "duration_sec": 0.64,
+          "ops_per_sec": 778.94,
+          "cpu_percent": 2.0,
+          "memory_percent": 46.6
+        },
+        {
+          "users": 150,
+          "total_ops": 750,
+          "successful": 699,
+          "failed": 51,
+          "success_rate": 93.2,
+          "duration_sec": 1.85,
+          "ops_per_sec": 406.34,
+          "cpu_percent": 0.0,
+          "memory_percent": 50.1
+        },
+        {
+          "users": 200,
+          "total_ops": 1000,
+          "successful": 842,
+          "failed": 158,
+          "success_rate": 84.2,
+          "duration_sec": 3.15,
+          "ops_per_sec": 317.06,
+          "cpu_percent": 2.0,
+          "memory_percent": 50.9
+        }
+      ]
+    },
+    {
+      "name": "sustained_load",
+      "results": {
+        "duration_sec": 60.01,
+        "total_operations": 86898,
+        "successful": 86898,
+        "failed": 0,
+        "success_rate": 100.0,
+        "avg_ops_per_sec": 1448.07,
+        "metrics_history": [
+          {
+            "timestamp": 1760948824.3722017,
+            "cpu": 2.0,
+            "memory": 45.1
+          },
+          {
+            "timestamp": 1760948826.8778434,
+            "cpu": 3.9,
+            "memory": 46.6
+          },
+          {
+            "timestamp": 1760948829.3849425,
+            "cpu": 4.0,
+            "memory": 47.0
+          },
+          {
+            "timestamp": 1760948831.8914957,
+            "cpu": 14.3,
+            "memory": 47.0
+          },
+          {
+            "timestamp": 1760948834.3970406,
+            "cpu": 2.0,
+            "memory": 47.0
+          },
+          {
+            "timestamp": 1760948836.9030714,
+            "cpu": 2.0,
+            "memory": 47.0
+          },
+          {
+            "timestamp": 1760948839.4109724,
+            "cpu": 0.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948841.9174323,
+            "cpu": 3.9,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948844.4248304,
+            "cpu": 6.1,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948846.9305642,
+            "cpu": 3.9,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948849.4376504,
+            "cpu": 4.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948851.9444659,
+            "cpu": 2.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948854.458192,
+            "cpu": 4.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948856.9651284,
+            "cpu": 3.9,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948859.4718845,
+            "cpu": 4.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948861.9809663,
+            "cpu": 5.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948864.4879472,
+            "cpu": 3.9,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948866.9950855,
+            "cpu": 14.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948869.5033069,
+            "cpu": 0.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948872.0097997,
+            "cpu": 4.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948874.5166197,
+            "cpu": 2.4,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948877.023592,
+            "cpu": 0.0,
+            "memory": 47.1
+          },
+          {
+            "timestamp": 1760948879.531037,
+            "cpu": 13.7,
+            "memory": 47.2
+          },
+          {
+            "timestamp": 1760948882.0496528,
+            "cpu": 44.9,
+            "memory": 47.2
+          }
+        ]
+      }
+    }
+  ]
+}

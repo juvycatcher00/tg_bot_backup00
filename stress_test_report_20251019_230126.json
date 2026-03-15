@@ -1,0 +1,79 @@
+{
+  "test_date": "2025-10-19T23:01:26.021651",
+  "server_specs": "1 vCPU, 2GB RAM",
+  "max_sustainable_users": 500,
+  "test_results": {
+    "10": {
+      "duration": 5.012970685958862,
+      "operations_per_second": 871.7385905008783,
+      "avg_latency_ms": 11.445268177058658,
+      "p95_latency_ms": 12.226629257202148,
+      "error_rate": 0.0,
+      "cpu_percent": 0.0,
+      "memory_percent": 42.6
+    },
+    "25": {
+      "duration": 5.0194549560546875,
+      "operations_per_second": 2193.4652460062925,
+      "avg_latency_ms": 11.365607266867439,
+      "p95_latency_ms": 12.121706008911133,
+      "error_rate": 0.0,
+      "cpu_percent": 2.0,
+      "memory_percent": 42.6
+    },
+    "50": {
+      "duration": 5.032036304473877,
+      "operations_per_second": 2266.4780836060454,
+      "avg_latency_ms": 21.970996681314023,
+      "p95_latency_ms": 27.311043739318848,
+      "error_rate": 0.0,
+      "cpu_percent": 1.0,
+      "memory_percent": 42.6
+    },
+    "100": {
+      "duration": 5.045456886291504,
+      "operations_per_second": 2296.7196551584007,
+      "avg_latency_ms": 43.29780067478709,
+      "p95_latency_ms": 54.4439172744751,
+      "error_rate": 0.0,
+      "cpu_percent": 1.0,
+      "memory_percent": 42.6
+    },
+    "200": {
+      "duration": 5.072407007217407,
+      "operations_per_second": 2341.8862057200167,
+      "avg_latency_ms": 84.39616425097641,
+      "p95_latency_ms": 93.74368786811829,
+      "error_rate": 0.0,
+      "cpu_percent": 0.0,
+      "memory_percent": 42.6
+    },
+    "300": {
+      "duration": 5.113962650299072,
+      "operations_per_second": 2205.139296302937,
+      "avg_latency_ms": 133.5756706323557,
+      "p95_latency_ms": 222.522402604421,
+      "error_rate": 0.0,
+      "cpu_percent": 2.0,
+      "memory_percent": 42.6
+    },
+    "400": {
+      "duration": 5.164556980133057,
+      "operations_per_second": 2218.970580455238,
+      "avg_latency_ms": 175.8587377487341,
+      "p95_latency_ms": 216.97683215141296,
+      "error_rate": 0.0,
+      "cpu_percent": 0.0,
+      "memory_percent": 42.6
+    },
+    "500": {
+      "duration": 5.189983129501343,
+      "operations_per_second": 2273.610473399314,
+      "avg_latency_ms": 215.1676580725294,
+      "p95_latency_ms": 244.586932182312,
+      "error_rate": 0.0,
+      "cpu_percent": 0.0,
+      "memory_percent": 42.5
+    }
+  }
+}

@@ -1,0 +1,71 @@
+# =============================================================================
+# Git Ignore for Telegram Bot
+# =============================================================================
+
+# Environment and secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+.venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+*.log
+logs/
+/var/log/
+
+# Database
+*.dump
+*.sql.bak
+*.db
+
+# Backups
+backups/
+*.backup
+*.bak
+
+# Cache
+.cache/
+*.cache
+redis-dump.rdb
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Build
+build/
+dist/
+*.egg-info/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+Thumbs.db
