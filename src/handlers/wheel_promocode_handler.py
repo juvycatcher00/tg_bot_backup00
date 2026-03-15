@@ -1,6 +1,7 @@
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
+from datetime import datetime
 import asyncpg
 
 router = Router()
@@ -20,7 +21,7 @@ async def apply_wheel_promocode(user_id: int, promo_code: str, db_pool) -> dict:
         if promo['user_id'] is not None:
             return {"success": False, "error": "Промокод уже использован"}
 
-        if promo['expires_at'] < asyncpg.datetime.datetime.now():
+        if promo['expires_at'] < datetime.now():
             return {"success": False, "error": "Промокод истек"}
 
         await conn.execute("""
