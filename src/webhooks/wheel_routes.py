@@ -182,8 +182,10 @@ async def handle_inventory_request(request):
             """, tid)
             items = [dict(row) for row in rows]
             for item in items:
-                if item['expires_at']:
+                if item.get('expires_at'):
                     item['expires_at'] = item['expires_at'].isoformat()
+                if item.get('created_at'):
+                    item['created_at'] = item['created_at'].isoformat()
         return web.json_response({"success": True, "items": items})
     except Exception as e:
         logger.error(f"Inventory error: {e}")
